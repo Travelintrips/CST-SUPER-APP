@@ -77,6 +77,11 @@ export async function approveCustomerPortalSettlementEvidence(
 ):Promise<void> {
   if(!actor.trim()||!Number.isSafeInteger(mutationId)||mutationId<=0) throw review("approval actor or mutation missing");
   const a=amounts(input);
+  await client.query("SAVEPOINT cp019b_owner_transaction_check");
+  await client.query("RELEASE SAVEPOINT cp019b_owner_transaction_check");
+  // Consumer claims processing before locking the payment: same lock order.
+  await client.query(`SELECT id FROM customer_finance_processing WHERE source_project='customer_portal'
+    AND source_payment_id=$1 AND event_type='payment_confirmed' FOR UPDATE`,[input.paymentId]);
   await lockPayment(client,input);
   const m=await importEvidence(client,input,mutationId,a.net);
   assertUnposted(m);
@@ -91,14 +96,21 @@ export async function approveCustomerPortalSettlementEvidence(
   await client.query("UPDATE bank_mutations SET approved_by=$2,approved_at=NOW(),updated_at=NOW() WHERE id=$1",[mutationId,actor]);
   await client.query(`INSERT INTO bank_reconciliation_audit(mutation_id,action,actor,meta)
     VALUES($1,'CUSTOMER_PORTAL_SETTLEMENT_EVIDENCE_APPROVED',$2,jsonb_build_object('payment_id',$3::int,'source','public.payments'))`,[mutationId,actor,input.paymentId]);
+  // Only requeue a failed admission for absent bank evidence; never retry
+  // a different financial exception or a posted event automatically.
+  await client.query(`UPDATE customer_finance_processing SET status='pending',available_at=NOW(),locked_at=NULL,last_error=NULL,updated_at=NOW()
+    WHERE source_project='customer_portal' AND source_payment_id=$1 AND event_type='payment_confirmed'
+    AND status='manual_review' AND last_error='CUSTOMER_PORTAL_MANUAL_REVIEW: unique approved independent bank mutation required'`,[input.paymentId]);
 }
 /** Post once, against previously approved independent bank evidence only. */
 export async function settleCustomerPortalPayment(client:QueryClient,input:CustomerPortalSettlementInput):Promise<CustomerPortalSettlementResult> {
   const a=amounts(input);
+  await client.query("SAVEPOINT cp019b_owner_transaction_check");
+  await client.query("RELEASE SAVEPOINT cp019b_owner_transaction_check");
   await lockPayment(client,input);
   const approvals=await client.query(`SELECT mutation_id FROM bank_reconciliation_matches
     WHERE candidate_type='customer_portal_payment' AND candidate_source='public.payments'
-     AND candidate_id=$1 AND status='approved' AND amount_match AND order_id_match FOR UPDATE`,[input.paymentId]);
+     AND candidate_id=$1 AND status='approved' AND amount_match AND order_id_match`,[input.paymentId]);
   if(approvals.rows.length!==1) throw review("unique approved independent bank mutation required");
   const mutationId=Number(approvals.rows[0].mutation_id);
   const m=await importEvidence(client,input,mutationId,a.net);
@@ -106,8 +118,10 @@ export async function settleCustomerPortalPayment(client:QueryClient,input:Custo
     AND action='CUSTOMER_PORTAL_SETTLEMENT_EVIDENCE_APPROVED' AND actor=$2
     AND meta->>'payment_id'=$3 AND meta->>'source'='public.payments' FOR SHARE`,[mutationId,m.approved_by,String(input.paymentId)]);
   if(!m.approved_at||!String(m.approved_by??"").trim()||audit.rows.length!==1) throw review("settlement approval audit missing");
-  const others=await client.query("SELECT id FROM bank_reconciliation_matches WHERE mutation_id=$1 AND status='approved' FOR UPDATE",[mutationId]);
-  if(others.rows.length!==1)throw review("bank mutation approval ambiguous");
+  const others=await client.query("SELECT id,candidate_type,candidate_source,candidate_id,amount_match,order_id_match FROM bank_reconciliation_matches WHERE mutation_id=$1 AND status='approved' FOR UPDATE",[mutationId]);
+  if(others.rows.length!==1||others.rows[0].candidate_type!=="customer_portal_payment"||
+      others.rows[0].candidate_source!=="public.payments"||others.rows[0].candidate_id!==input.paymentId||
+      !others.rows[0].amount_match||!others.rows[0].order_id_match)throw review("bank mutation approval ambiguous");
   const key="customer_portal:payment:"+input.paymentId;
   const existing=await client.query(`SELECT b.*,i.payment_id,i.gross_amount AS item_gross,i.status AS item_status,
     b.settlement_date::text AS bank_date

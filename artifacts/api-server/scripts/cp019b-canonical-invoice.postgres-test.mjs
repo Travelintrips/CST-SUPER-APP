@@ -83,6 +83,11 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       CREATE TEMP TABLE sales_documents(id int primary key,company_id int,doc_number text,amount_paid numeric,status text);
       CREATE TEMP TABLE payments(id int primary key,company_id int,ref_kind text,ref_id int,status text,amount numeric);
       CREATE TEMP TABLE customer_payment_finance_events(source_payment_id int,company_id int,source_project text,event_type text,payment_provider text,provider_reference text,amount numeric,currency text);
+      CREATE TEMP TABLE customer_finance_processing(id serial primary key,source_project text,source_payment_id int,event_type text,status text,last_error text,available_at timestamptz,locked_at timestamptz,updated_at timestamptz);
+      INSERT INTO customer_finance_processing(source_project,source_payment_id,event_type,status,last_error) VALUES
+        ('customer_portal',301,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: unique approved independent bank mutation required'),
+        ('customer_portal',302,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: AR balance requires reconciliation'),
+        ('other_project',301,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: unique approved independent bank mutation required');
       CREATE TEMP TABLE bank_mutation_import_batches(id int primary key,company_id int);
       CREATE TEMP TABLE bank_mutation_imports(id int primary key,import_batch_id int,transaction_date date,unique_key text,description text,credit numeric,debit numeric,bank_account_id int,journal_entry_id int,status text,linked_transaction_type text,linked_transaction_id int,reconciliation_status text);
       CREATE TEMP TABLE bank_mutations(id int primary key,company_id int,bank_account_id int,transaction_date date,credit_amount numeric,debit_amount numeric,amount numeric,direction text,mutation_key text,source text,import_batch_id int,import_row_id int,status text,journal_entry_id int,accounting_posted boolean,linked_transaction_type text,linked_transaction_id int,reconciliation_status text,approved_by text,approved_at timestamptz,updated_at timestamptz);
@@ -161,6 +166,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p3,203,"fixture-owner")),/independent bank statement/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p2,201,"fixture-owner")),/independent bank statement/);
     await withCustomerPortalFinanceSavepoint(client,()=>approve(client,p1,201,"fixture-owner"));
+    assert.deepEqual((await client.query("select status from customer_finance_processing order by id")).rows.map(x=>x.status),["pending","manual_review","manual_review"]);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p1,201,"fixture-owner")),/existing bank approval/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
       await settle(client,p1);
@@ -175,6 +181,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(await count("customer_portal_settlement_batches"),1);
     assert.equal((await client.query("select date::text as d from accounting_entries where id=$1",[deposit.journalEntryId])).rows[0].d,"2026-12-22");
     await withCustomerPortalFinanceSavepoint(client,()=>approve(client,p2,202,"fixture-owner"));
+    assert.deepEqual((await client.query("select status from customer_finance_processing order by id")).rows.map(x=>x.status),["pending","manual_review","manual_review"]);
     const final=await withCustomerPortalFinanceSavepoint(client,()=>settle(client,p2));
     assert.equal(final.netAmount,58.5);
     assert.equal(await count("bank_mutations"),3);

@@ -39,7 +39,7 @@ export async function processCustomerPortalFinance(options: {
       (source_project, source_payment_id, event_type, correlation_id)
     SELECT source_project, source_payment_id, event_type, correlation_id
       FROM customer_payment_finance_events e
-     WHERE e.event_type = 'payment_confirmed'
+     WHERE e.source_project='customer_portal' AND e.event_type = 'payment_confirmed'
            AND ($1::int[] IS NULL OR e.source_payment_id = ANY($1::int[]))
        AND NOT EXISTS (
          SELECT 1 FROM customer_finance_processing p
@@ -54,7 +54,7 @@ export async function processCustomerPortalFinance(options: {
        SET status='processing', attempts=attempts+1, locked_at=NOW(), updated_at=NOW()
      WHERE p.id IN (
        SELECT p2.id FROM customer_finance_processing p2
-         WHERE p2.status IN ('pending','failed')
+         WHERE p2.source_project='customer_portal' AND p2.event_type='payment_confirmed' AND p2.status IN ('pending','failed')
            AND ($2::int[] IS NULL OR p2.source_payment_id = ANY($2::int[]))
           AND p2.available_at <= NOW()
           AND (p2.locked_at IS NULL OR p2.locked_at < NOW() - INTERVAL '15 minutes')
