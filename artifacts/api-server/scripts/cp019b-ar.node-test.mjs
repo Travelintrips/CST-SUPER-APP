@@ -29,3 +29,18 @@ test("CP-019B runtime source ordering and central/legacy owner separation", () =
   assert.match(routes,/if \(shouldRunCustomerPortalLegacyFinanceWrites\(\)\) \{\s*const paymentPosted = await postPaymentReceived/);
   assert.match(routes,/AND \$\{paymentsTable\.status\} = 'pending'/);
 });
+test("CP-019B atomic invoice path uses caller client, strict canonical posting and savepoint",()=>{
+ const source=readFileSync(new URL("../src/lib/accounting.ts",import.meta.url),"utf8");
+ const consumer=readFileSync(new URL("../src/lib/customerPortalFinanceConsumer.ts",import.meta.url),"utf8");
+ assert.match(consumer,/drizzle\(client\)/);
+ assert.match(consumer,/withCustomerPortalFinanceSavepoint\(client/);
+ assert.match(consumer,/postCustomerPortalSalesInvoiceAtomic\(postingClient/);
+ assert.doesNotMatch(consumer,/await postSalesInvoice\(/);
+ assert.match(consumer,/finance_project_config_id=\$2/);
+ assert.match(source,/if \(strictAtomic\) throw seqErr/);
+ assert.match(source,/CUSTOMER_PORTAL_JOURNAL_REPLAY_CONFLICT/);
+ assert.match(source,/\},"SAL","posted",true\)/);
+ const strict=source.slice(source.indexOf("if (strictAtomic) {\n    // The consumer"),source.indexOf("// Emit POST ledger event without awaiting it."));
+ assert.match(strict,/await client.execute/);
+ assert.doesNotMatch(strict,/\bdb\.execute/);
+});

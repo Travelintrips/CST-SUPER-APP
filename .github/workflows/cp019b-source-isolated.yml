@@ -5,6 +5,7 @@ on:
     paths:
       - 'artifacts/api-server/src/lib/customerPortal*'
       - 'artifacts/api-server/src/routes/payments.ts'
+      - 'artifacts/api-server/src/lib/accounting.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
       - '.github/workflows/cp019b-source-isolated.yml'
 permissions:
@@ -19,3 +20,30 @@ jobs:
         with:
           node-version: 22
       - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-ar.node-test.mjs
+  postgres-savepoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: cp019b_fixture
+          POSTGRES_USER: cp019b_fixture
+          POSTGRES_PASSWORD: cp019b-fixture-only
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U cp019b_fixture -d cp019b_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install isolated test-only PostgreSQL client
+        run: npm install --prefix "$RUNNER_TEMP/cp019b-test-deps" --no-save --ignore-scripts --no-audit --no-fund pg@8.20.0
+      - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-savepoint.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg

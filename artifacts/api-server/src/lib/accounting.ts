@@ -319,6 +319,9 @@ function round2(n: number): number {
 // exists on the root database instance. Accounting only needs the shared query
 // builder surface, so omit that root-only property and keep db/tx compatible.
 export type DbClient = Omit<typeof db, "$client">;
+// Query-only structural surface shared by the canonical engine and a
+// Drizzle wrapper over the caller-owned pg transaction.
+export type AtomicPostingClient = Pick<DbClient, "select" | "insert" | "update" | "execute">;
 
 /**
  * Atomic sequence counter via UPSERT — aman terhadap race condition concurrency.
@@ -331,10 +334,11 @@ export type DbClient = Omit<typeof db, "$client">;
  * journal_sequences dari accounting_entries yang ada agar tidak tabrakan.
  */
 async function _nextEntryNumber(
-  client: DbClient,
+  client: AtomicPostingClient,
   journalCode: string,
   source?: string,
   companyId?: number | null,
+  strictAtomic = false,
 ): Promise<string> {
   const year = new Date().getFullYear();
   const prefix = (source === "manual" || !source) ? "JE" : journalCode;
@@ -354,6 +358,7 @@ async function _nextEntryNumber(
       .toString().padStart(6, "0");
     return `${prefix}/${year}/${seq}`;
   } catch (seqErr) {
+    if (strictAtomic) throw seqErr;
     // Fallback ke MAX-based jika tabel journal_sequences belum siap (migration in progress).
     // PENTING: gunakan `db` global, BUKAN `client` — jika `client` adalah transaction
     // yang sedang abort (INSERT gagal → transaction poisoned), semua query berikutnya
@@ -375,10 +380,11 @@ async function _nextEntryNumber(
  * Jangan export langsung; gunakan `postEntry` atau `postIntercompanyPair`.
  */
 async function _postEntryCore(
-  client: DbClient,
+  client: AtomicPostingClient,
   input: PostingInput,
   journalCode: string,
   initialStatus: "posted" | "draft" | "pending_approval" = "posted",
+  strictAtomic = false,
 ): Promise<typeof accountingEntriesTable.$inferSelect> {
   if (input.lines.length === 0) {
     throw new Error("Journal entry must have at least one line");
@@ -400,6 +406,25 @@ async function _postEntryCore(
   const resumeExistingDraft = async (
     existing: typeof accountingEntriesTable.$inferSelect,
   ): Promise<typeof accountingEntriesTable.$inferSelect> => {
+    if (strictAtomic) {
+      // Never promote a historical draft or silently reuse a voided/mismatched
+      // entry. Confirm the actual line signature in the caller transaction.
+      const lines = await client.select({
+        accountId: accountingEntryLinesTable.accountId,
+        debit: accountingEntryLinesTable.debit,
+        credit: accountingEntryLinesTable.credit,
+      }).from(accountingEntryLinesTable).where(eq(accountingEntryLinesTable.entryId, existing.id));
+      const signature = (items: Array<{accountId: number; debit: number | string | null; credit: number | string | null}>) =>
+        items.map(l => [l.accountId, Number(l.debit).toFixed(2), Number(l.credit).toFixed(2)].join(":")).sort().join("|");
+      if (existing.status !== "posted" || existing.companyId !== input.companyId ||
+          existing.journalId !== input.journalId || existing.ref !== (input.ref ?? null) ||
+          Number(existing.totalDebit) !== round2(input.lines.reduce((sum,l)=>sum+l.debit,0)) ||
+          Number(existing.totalCredit) !== round2(input.lines.reduce((sum,l)=>sum+l.credit,0)) ||
+          lines.length !== input.lines.length || signature(lines) !== signature(input.lines)) {
+        throw new Error("CUSTOMER_PORTAL_JOURNAL_REPLAY_CONFLICT");
+      }
+      return existing;
+    }
     if (initialStatus !== "posted" || existing.status !== "draft") return existing;
 
     const loadFinancialSignature = async (entryId: number) => {
@@ -559,7 +584,7 @@ async function _postEntryCore(
     } catch (err) {
       // Jika error adalah period-closed (kita throw sendiri), re-throw.
       // Jika error adalah DB error (tabel belum ada dll), lanjutkan saja.
-      if (err instanceof Error && err.message.startsWith("PERIOD_CLOSED:")) throw err;
+      if (strictAtomic || (err instanceof Error && err.message.startsWith("PERIOD_CLOSED:"))) throw err;
       logger.warn({ err }, "[_postEntryCore] Period lock check failed (non-fatal on DB error) — proceeding");
     }
   }
@@ -577,7 +602,7 @@ async function _postEntryCore(
   const totalDebit  = round2(input.lines.reduce((s, l) => s + (l.debit  ?? 0), 0));
   const totalCredit = round2(input.lines.reduce((s, l) => s + (l.credit ?? 0), 0));
 
-  const entryNumber = await _nextEntryNumber(client, journalCode, input.source, input.companyId);
+  const entryNumber = await _nextEntryNumber(client, journalCode, input.source, input.companyId, strictAtomic);
   const dateStr = input.date.toISOString().split("T")[0]!;
 
   const entryValues = {
@@ -633,6 +658,7 @@ async function _postEntryCore(
         attempt,
       }, "_postEntryCore INSERT failed — full PG error");
 
+      if (strictAtomic) throw insertErr;
       if (pgCode === "22P02" && !enumPatchedOnce) {
         // PostgreSQL 22P02 = invalid input value for enum — self-heal once.
         enumPatchedOnce = true;
@@ -691,6 +717,7 @@ async function _postEntryCore(
         journalCode,
         input.source,
         input.companyId,
+        strictAtomic,
       );
       logger.warn({ attempt: attempt + 1, newNum: currentEntryNumber }, "postEntry: entry_number conflict, retrying with new number");
     }
@@ -718,6 +745,29 @@ async function _postEntryCore(
       .set({ status: initialStatus as "posted" })
       .where(eq(accountingEntriesTable.id, entry!.id));
     entry = { ...entry!, status: initialStatus as "posted" };
+  }
+
+  if (strictAtomic) {
+    // The consumer must not leak audit/checksum writes outside its savepoint.
+    // Use the same client and propagate any SQL failure. No implicit global
+    // outbox, lock, migration, or background spot-check is triggered here.
+    const period = input.date.toISOString().slice(0, 7);
+    const payload = JSON.stringify({
+      entryNumber: entry.entryNumber, source, sourceId, totalDebit, totalCredit,
+    });
+    const checksum = createHash("sha256").update(JSON.stringify({
+      entryNumber: entry.entryNumber, source, sourceId, totalDebit, totalCredit,
+      companyId: requireAccountingCompanyId(input.companyId), date: dateStr,
+    })).digest("hex");
+    await client.execute(sql`
+      INSERT INTO ledger_events (company_id,event_type,period,entry_id,actor,payload)
+      VALUES (${requireAccountingCompanyId(input.companyId)},'POST',${period},
+              ${entry.id},${input.createdById ?? null},${payload}::jsonb)
+    `);
+    await client.execute(sql`
+      UPDATE accounting_entries SET checksum_hash=${checksum} WHERE id=${entry.id}
+    `);
+    return entry;
   }
 
   // Emit POST ledger event without awaiting it. It intentionally uses global
@@ -1616,6 +1666,77 @@ export async function postSalesInvoice(args: {
     });
     return false;
   }
+}
+
+/**
+ * Customer Portal-only canonical invoice posting on the consumer's existing
+ * transaction. This path does not seed accounting settings, execute a migration,
+ * or use global db fallbacks. Missing company-owned settings fail closed.
+ */
+export async function postCustomerPortalSalesInvoiceAtomic(
+  client: AtomicPostingClient,
+  args: {
+    salesDocId: number; docNumber: string; customerName: string;
+    netAmount: number; taxAmount: number; grandTotal: number; invoiceDate: string;
+    taxAccountId: number; revenueAccountId: number; companyId: number;
+  },
+): Promise<number> {
+  const companyId = requireAccountingCompanyId(args.companyId);
+  if (!Number.isInteger(args.salesDocId) || args.salesDocId <= 0 ||
+      !args.docNumber || !/^\d{4}-\d{2}-\d{2}$/.test(args.invoiceDate) ||
+      !Number.isFinite(args.netAmount) || !Number.isFinite(args.taxAmount) ||
+      !Number.isFinite(args.grandTotal) || args.netAmount < 0 || args.taxAmount < 0 ||
+      args.grandTotal <= 0 || round2(args.netAmount) !== args.netAmount ||
+      round2(args.taxAmount) !== args.taxAmount || round2(args.netAmount + args.taxAmount) !== args.grandTotal) {
+    throw new Error("CUSTOMER_PORTAL_INVOICE_AMOUNT_OR_DATE_INVALID");
+  }
+  const settingsResult = await client.execute(sql`
+    SELECT ar_account_id, sales_journal_id FROM accounting_settings
+     WHERE company_id=${companyId} FOR SHARE
+  `);
+  const settings = settingsResult.rows as Array<{ar_account_id:number;sales_journal_id:number}>;
+  if (settings.length !== 1 || !settings[0]?.ar_account_id || !settings[0]?.sales_journal_id) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_ACCOUNTING_SETTINGS");
+  }
+  const { ar_account_id: arAccount, sales_journal_id: journalId } = settings[0];
+  const coaIds = [arAccount,args.revenueAccountId,...(args.taxAmount > 0 ? [args.taxAccountId] : [])];
+  if (coaIds.some(id=>!Number.isInteger(id)||id<=0) || new Set(coaIds).size !== coaIds.length) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_COA");
+  }
+  const accounts = await client.execute(sql`
+    SELECT id, type FROM chart_of_accounts
+     WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE'
+       AND id IN (${sql.join(coaIds.map(id=>sql`${id}`),sql`, `)}) FOR SHARE
+  `);
+  const roles = new Map((accounts.rows as Array<{id:number;type:string}>).map(row=>[Number(row.id),row.type]));
+  if (roles.get(arAccount)!=="asset" || roles.get(args.revenueAccountId)!=="revenue" ||
+      (args.taxAmount>0 && roles.get(args.taxAccountId)!=="liability")) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_COA");
+  }
+  const journal = await client.execute(sql`
+    SELECT id FROM accounting_journals
+     WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='sales' FOR SHARE
+  `);
+  if (journal.rows.length !== 1) throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_JOURNAL");
+  const reversal = await client.execute(sql`
+    SELECT id FROM accounting_entries WHERE source='reversal' AND source_id=${args.salesDocId}
+      AND company_id=${companyId} AND journal_id=${journalId}
+  `);
+  if (reversal.rows.length) throw new Error("CUSTOMER_PORTAL_INVOICE_REVERSED_REQUIRES_REVIEW");
+  const lines: PostingLine[] = [
+    {accountId:arAccount,debit:args.grandTotal,credit:0,description:`Piutang ${args.docNumber}`},
+    {accountId:args.revenueAccountId,debit:0,credit:args.netAmount,description:`Pendapatan ${args.docNumber}`},
+  ];
+  if (args.taxAmount>0) lines.push({accountId:args.taxAccountId,debit:0,credit:args.taxAmount,description:`PPN Keluaran ${args.docNumber}`});
+  const date = new Date(`${args.invoiceDate}T00:00:00Z`);
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0,10)!==args.invoiceDate) {
+    throw new Error("CUSTOMER_PORTAL_INVOICE_DATE_INVALID");
+  }
+  const entry = await _postEntryCore(client,{
+    source:"sales_invoice",sourceId:args.salesDocId,companyId,journalId,date,
+    ref:args.docNumber,description:`Faktur penjualan ${args.docNumber}`,lines,
+  },"SAL","posted",true);
+  return entry.id;
 }
 
 // ── Logistic serviceType → COA base code mapping ────────────────────────────
