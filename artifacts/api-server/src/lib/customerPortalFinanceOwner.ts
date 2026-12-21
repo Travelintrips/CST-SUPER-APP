@@ -78,7 +78,12 @@ export async function approveAndReconcileCustomerPortal(client:Client,c:OwnerCon
   }
   await approveCustomerPortalSettlementEvidence(client,input,mutationId,c.userId);
   const result=await processCustomerPortalFinance({client,sourcePaymentIds:[paymentId],limit:1,useSavepoints:true});
-  if(result.posted!==1||result.claimed!==1)invalid("selected payment did not post; rollback required");
+  if(result.posted!==1||result.claimed!==1){
+    const failed=await client.query("SELECT status,last_error FROM customer_finance_processing WHERE source_project='customer_portal' AND source_payment_id=$1 AND event_type='payment_confirmed'",[paymentId]);
+    // Internal diagnostic only; HTTP route deliberately returns a fixed code.
+    invalid("selected payment did not post; rollback required: "+String(failed.rows[0]?.status??"missing")+
+      " / "+String(failed.rows[0]?.last_error??"no failure detail").slice(0,500));
+  }
   const settled=await client.query(`SELECT b.settlement_journal_id FROM customer_portal_settlement_batches b
     JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
     WHERE i.payment_id=$1 AND b.company_id=1 AND b.canonical_bank_mutation_id=$2 AND b.status='reconciled'`,[paymentId,mutationId]);

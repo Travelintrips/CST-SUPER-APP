@@ -207,7 +207,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         ADD COLUMN updated_at timestamptz;
       ALTER TABLE customer_finance_processing ADD COLUMN correlation_id text,
         ADD COLUMN attempts int DEFAULT 0,ADD COLUMN processed_at timestamptz,
-        ALTER COLUMN available_at SET DEFAULT NOW(),ADD UNIQUE(source_project,source_payment_id,event_type);
+        ALTER COLUMN available_at SET DEFAULT NOW(),ALTER COLUMN status SET DEFAULT 'pending',ADD UNIQUE(source_project,source_payment_id,event_type);
       ALTER TABLE customer_payment_finance_events ADD COLUMN sales_document_id int,
         ADD COLUMN payment_method text DEFAULT 'qris',ADD COLUMN paid_at timestamptz DEFAULT '2026-12-21T00:00:00Z',
         ADD COLUMN correlation_id text,ADD COLUMN product_scope text DEFAULT 'goods',ADD COLUMN service_scope text,
