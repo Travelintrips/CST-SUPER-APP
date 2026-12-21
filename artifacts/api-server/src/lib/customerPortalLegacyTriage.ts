@@ -44,6 +44,7 @@ SELECT b.id::text "batchId",b.canonical_bank_mutation_id "mutationId",
   AND ev.provider_reference=ANY(regexp_split_to_array(i.description,'[^A-Za-z0-9_-]+')),false) "importExact",
  COALESCE(m.approved_at IS NOT NULL AND length(trim(m.approved_by))>0
   AND (SELECT count(*)=1 FROM public.bank_reconciliation_matches r WHERE r.mutation_id=m.id AND r.status='approved')
+  AND (SELECT count(*)=1 FROM public.bank_reconciliation_matches r WHERE r.status='approved' AND r.candidate_type='customer_portal_payment' AND r.candidate_source='public.payments' AND r.candidate_id=b.payment_id::text)
   AND (SELECT count(*)=1 FROM public.bank_reconciliation_matches r WHERE r.mutation_id=m.id AND r.status='approved'
    AND r.candidate_type='customer_portal_payment' AND r.candidate_source='public.payments'
    AND r.candidate_id=b.payment_id::text AND r.amount_match AND r.order_id_match)

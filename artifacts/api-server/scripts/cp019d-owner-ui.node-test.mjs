@@ -66,6 +66,8 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     assert.equal(document.querySelector('[aria-label="Audit anomali settlement"]'),null);
     assert.equal(document.querySelector("fieldset").disabled,true);
     assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+    let blockedRequests=0;globalThis.fetch=async()=>{blockedRequests++;throw Error("must not call")};
+    await React.act(async()=>document.querySelector('button[type="submit"]').click());assert.equal(blockedRequests,0);
     console.log("CP024_OWNER_UI_READ_ONLY_TRIAGE_HOLD_AND_TAMPERED_RESPONSE_FAIL_CLOSED_PASS");
     await React.act(async()=>root.render(React.createElement(Owner,{companyId:2})));
     assert.equal(document.querySelector("form"),null);

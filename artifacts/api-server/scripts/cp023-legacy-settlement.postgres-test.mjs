@@ -214,6 +214,12 @@ test("CP023 exact synthetic audit, atomic quarantine, immutable financial histor
   assert.equal(exact.status,"HOLD_MANUAL_RECONCILIATION");
   assert.equal(extra.release,"HOLD");
   console.log("CP024_EXACT_STRUCTURAL_EVIDENCE_STILL_REQUIRES_ACCOUNTING_REVIEW_PASS");
+  await c.query("INSERT INTO bank_reconciliation_matches(id,mutation_id,candidate_type,status,candidate_source,candidate_id,amount_match,order_id_match) VALUES(9506,9506,'customer_portal_payment','approved','public.payments','9501',true,true)");
+  const conflict=(await read(c,()=>triage(c,1))).groups.find(g=>g.mutationId===9500);
+  assert.equal(conflict.status,"HOLD_BANK_EVIDENCE");assert.ok(conflict.batches[0].findings.includes("BANK_APPROVAL_UNVERIFIED"));
+  await c.query("ALTER TABLE public.sales_documents ENABLE ROW LEVEL SECURITY; GRANT SELECT ON public.sales_documents TO cp022_finance_consumer; CREATE POLICY cp024_fixture_tenant ON public.sales_documents FOR SELECT TO cp022_finance_consumer USING(company_id=1)");
+  await assert.rejects(read(c,async()=>{await c.query("SET LOCAL ROLE cp022_finance_consumer");await triage(c,1)}),/incomplete additional source visibility/);
+  console.log("CP024_DUPLICATE_APPROVAL_AND_FILTERED_INVOICE_VISIBILITY_DENIED_PASS");
 
  }finally{await second.end();await c.end();await rm(tmp,{recursive:true,force:true})}
 });
