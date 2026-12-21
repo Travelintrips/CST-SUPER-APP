@@ -14,6 +14,7 @@ const {drizzle}=require("drizzle-orm/node-postgres");
 const {getTableColumns}=require("drizzle-orm");
 const repo=fileURLToPath(new URL("../../../",import.meta.url));
 const accounting=resolve(repo,"artifacts/api-server/src/lib/accounting.ts");
+const adapter=resolve(repo,"artifacts/api-server/src/lib/customerPortalSettlementAdapter.ts");
 const schema=resolve(repo,"lib/db/src/schema/accounting.ts");
 const currency=resolve(repo,"artifacts/api-server/src/lib/currencyTolerance.ts");
 const connectionString="postgresql://cp019b_fixture:cp019b-fixture-only@127.0.0.1:55433/cp019b_fixture";
@@ -28,7 +29,8 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     const output=resolve(tmp,"candidate.mjs");
     await build({
       stdin:{contents:
-        "export {postCustomerPortalSalesInvoiceAtomic} from "+JSON.stringify(accounting)+";\n"+
+        "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic} from "+JSON.stringify(accounting)+";\n"+
+        "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
         "export {accountingEntriesTable,accountingEntryLinesTable} from "+JSON.stringify(schema)+";",
         resolveDir:repo,sourcefile:"cp019b-test-entry.ts",loader:"ts"},
       bundle:true,platform:"node",format:"esm",packages:"external",outfile:output,
@@ -37,6 +39,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         b.onResolve({filter:/^\.\/accountingSeed\.js$/},()=>({path:"seed",namespace:"fixture"}));
         b.onResolve({filter:/^\.\/logger\.js$/},()=>({path:"logger",namespace:"fixture"}));
         b.onResolve({filter:/^\.\/currencyTolerance\.js$/},()=>({path:currency}));
+        b.onResolve({filter:/^\.\/accounting\.js$/},()=>({path:accounting}));
         b.onResolve({filter:/^\./},args=>args.importer===accounting?{path:args.path,external:true}:null);
         b.onLoad({filter:/.*/,namespace:"fixture"},args=>{
           if(args.path==="db")return {contents:
@@ -48,7 +51,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -67,15 +70,39 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await client.query(`
       CREATE TEMP TABLE chart_of_accounts(id int primary key,company_id int,type text,is_active boolean,is_postable boolean,is_header boolean,status text);
       CREATE TEMP TABLE accounting_journals(id int primary key,company_id int,is_active boolean,type text);
-      CREATE TEMP TABLE accounting_settings(company_id int,ar_account_id int,sales_journal_id int);
+      CREATE TEMP TABLE accounting_settings(company_id int,ar_account_id int,sales_journal_id int,bank_journal_id int);
       CREATE TEMP TABLE financial_periods(company_id int,year int,month int,is_closed boolean,override_allowed boolean);
       CREATE TEMP TABLE journal_sequences(journal_prefix text,company_id int,year int,next_seq int,primary key(journal_prefix,company_id,year));
       CREATE TEMP TABLE accounting_entries(${createColumns(accountingEntriesTable)},checksum_hash text,unique(entry_number),unique(source,source_id));
       CREATE TEMP TABLE accounting_entry_lines(${createColumns(accountingEntryLinesTable)},foreign key(entry_id) references accounting_entries(id));
       CREATE TEMP TABLE ledger_events(company_id int,event_type text,period text,entry_id int references accounting_entries(id),actor text,payload jsonb);
       INSERT INTO chart_of_accounts VALUES(11,1,'asset',true,true,false,'ACTIVE'),(12,1,'revenue',true,true,false,'ACTIVE'),(13,1,'liability',true,true,false,'ACTIVE'),(14,2,'revenue',true,true,false,'ACTIVE');
-      INSERT INTO accounting_journals VALUES(21,1,true,'sales');
-      INSERT INTO accounting_settings VALUES(1,11,21);
+      INSERT INTO chart_of_accounts VALUES(15,1,'asset',true,true,false,'ACTIVE'),(16,1,'expense',true,true,false,'ACTIVE');
+      INSERT INTO accounting_journals VALUES(21,1,true,'sales'),(22,1,true,'bank');
+      INSERT INTO accounting_settings VALUES(1,11,21,22);
+      CREATE TEMP TABLE sales_documents(id int primary key,company_id int,doc_number text,amount_paid numeric,status text);
+      CREATE TEMP TABLE payments(id int primary key,company_id int,ref_kind text,ref_id int,status text,amount numeric);
+      CREATE TEMP TABLE customer_payment_finance_events(source_payment_id int,company_id int,source_project text,event_type text,payment_provider text,provider_reference text,amount numeric,currency text);
+      CREATE TEMP TABLE bank_mutation_import_batches(id int primary key,company_id int);
+      CREATE TEMP TABLE bank_mutation_imports(id int primary key,import_batch_id int,transaction_date date,unique_key text,description text,credit numeric,debit numeric,bank_account_id int,journal_entry_id int,status text,linked_transaction_type text,linked_transaction_id int,reconciliation_status text);
+      CREATE TEMP TABLE bank_mutations(id int primary key,company_id int,bank_account_id int,transaction_date date,credit_amount numeric,debit_amount numeric,amount numeric,direction text,mutation_key text,source text,import_batch_id int,import_row_id int,status text,journal_entry_id int,accounting_posted boolean,linked_transaction_type text,linked_transaction_id int,reconciliation_status text,approved_by text,approved_at timestamptz,updated_at timestamptz);
+      CREATE TEMP TABLE bank_reconciliation_matches(id serial primary key,mutation_id int,candidate_type text,candidate_source text,candidate_id int,status text,amount_match boolean,order_id_match boolean,match_reason text);
+      CREATE TEMP TABLE bank_reconciliation_audit(id serial primary key,mutation_id int,action text,actor text,meta jsonb);
+      CREATE TEMP TABLE customer_portal_settlement_batches(id serial primary key,company_id int,provider_code text,bank_account_id text,settlement_date date,gross_amount numeric,mdr_amount numeric,fixed_fee_amount numeric,fee_tax_amount numeric,net_amount numeric,status text,settlement_journal_id int,canonical_bank_mutation_id int unique,canonical_key text unique);
+      CREATE TEMP TABLE customer_portal_settlement_items(id serial primary key,settlement_id int references customer_portal_settlement_batches(id),payment_id int unique,gross_amount numeric,status text default 'active');
+      INSERT INTO sales_documents VALUES(901,1,'CP019B-FIXTURE',0,'cancelled'),(903,1,'CP019B-PAID',100,'cancelled');
+      INSERT INTO payments VALUES(301,1,'sales',903,'paid',40),(302,1,'sales',903,'paid',60),(303,1,'sales',903,'paid',40),(304,1,'sales',901,'pending',10);
+      INSERT INTO customer_payment_finance_events VALUES(301,1,'customer_portal','payment_confirmed','fixture','PAYREF-301',40,'IDR'),(302,1,'customer_portal','payment_confirmed','fixture','PAYREF-302',60,'IDR'),(303,1,'customer_portal','payment_confirmed','fixture','PAYREF-303',40,'IDR');
+      INSERT INTO bank_mutation_import_batches VALUES(77,1),(78,2);
+      INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
+        (101,77,'2026-12-22','BANK-101','Settlement PAYREF-301',39,0,8,'DRAFT'),
+        (102,77,'2026-12-23','BANK-102','Settlement PAYREF-302',58.5,0,8,'DRAFT'),
+        (103,78,'2026-12-22','BANK-103','Settlement PAYREF-303',39,0,8,'DRAFT');
+      INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
+        (201,1,8,'2026-12-22',39,0,39,'IN','BANK-101','bank_import',77,101,'unmatched'),
+        (202,1,8,'2026-12-23',58.5,0,58.5,'IN','BANK-102','bank_import',77,102,'unmatched'),
+        (203,1,8,'2026-12-22',39,0,39,'IN','BANK-103','bank_import',78,103,'unmatched');
+
       INSERT INTO financial_periods VALUES(1,2026,12,false,false);
     `);
     const args={salesDocId:901,docNumber:"CP019B-FIXTURE",customerName:"Fixture",netAmount:90,taxAmount:10,grandTotal:100,invoiceDate:"2026-12-21",taxAccountId:13,revenueAccountId:12,companyId:1};
@@ -104,11 +131,61 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await client.query("update financial_periods set is_closed=true");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>post(qc,{...args,salesDocId:902,docNumber:"CLOSED"})),/PERIOD_CLOSED/);
     await client.query("update financial_periods set is_closed=false");
-    await client.query("insert into accounting_entries(company_id,journal_id,source,source_id,status,entry_number) values(1,21,'reversal',901,'posted','REV-FIXTURE')");
+    const reversal={salesDocId:901,companyId:1,docNumber:"CP019B-FIXTURE",reversalDate:"2026-12-22",actor:"fixture-owner",reason:"synthetic cancellation"};
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,reversal)),/PAYMENT_REQUIRES_REVIEW/);
+    await client.query("update payments set status='failed' where id=304");
+    await client.query("update financial_periods set is_closed=true");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,reversal)),/PERIOD_CLOSED/);
+    await client.query("update financial_periods set is_closed=false");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await reverse(qc,reversal);
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal(await count("accounting_entries"),1);
+    const reversalId=await withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,reversal));
+    assert.equal(await withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,reversal)),reversalId);
+    assert.equal(await count("accounting_entries"),2);
+    assert.deepEqual((await client.query("select account_id,debit::text,credit::text from accounting_entry_lines where entry_id=$1 order by account_id",[reversalId])).rows,[
+      {account_id:11,debit:"0.00",credit:"100.00"},{account_id:12,debit:"90.00",credit:"0.00"},{account_id:13,debit:"10.00",credit:"0.00"}
+    ]);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>post(qc,args)),/REVERSED_REQUIRES_REVIEW/);
-    assert.equal(await count("accounting_entry_lines"),3);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,{...reversal,salesDocId:903,docNumber:"CP019B-PAID"})),/NOT_UNPAID_CANCELLED/);
+    console.log("CP019B_ACTUAL_INVOICE_REVERSAL_PASS");
+
+    const cfg={bankAccountId:8,currency:"IDR",mdrRate:.025,fixedProviderFee:0,feeTaxRate:0,feeTaxInclusive:false,accountIds:{RECEIVING_BANK:15,MDR_EXPENSE:16}};
+    const p1={paymentId:301,companyId:1,providerCode:"fixture",providerReference:"PAYREF-301",settlementDate:"2026-12-21",grossAmount:40,config:cfg};
+    const p2={...p1,paymentId:302,providerReference:"PAYREF-302",grossAmount:60};
+    const p3={...p1,paymentId:303,providerReference:"PAYREF-303"};
+    const paidInvoice=await withCustomerPortalFinanceSavepoint(client,()=>post(qc,{...args,salesDocId:903,docNumber:"CP019B-PAID"}));
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>settle(client,p1)),/unique approved independent/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p3,203,"fixture-owner")),/independent bank statement/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p2,201,"fixture-owner")),/independent bank statement/);
+    await withCustomerPortalFinanceSavepoint(client,()=>approve(client,p1,201,"fixture-owner"));
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>approve(client,p1,201,"fixture-owner")),/existing bank approval/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await settle(client,p1);
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal(await count("customer_portal_settlement_batches"),0);
+    assert.equal(await count("customer_portal_settlement_items"),0);
+    assert.equal((await client.query("select journal_entry_id from bank_mutations where id=201")).rows[0].journal_entry_id,null);
+    const deposit=await withCustomerPortalFinanceSavepoint(client,()=>settle(client,p1));
+    assert.equal(deposit.netAmount,39);
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>settle(client,p1))).journalEntryId,deposit.journalEntryId);
+    assert.equal(await count("customer_portal_settlement_batches"),1);
+    assert.equal((await client.query("select date::text as d from accounting_entries where id=$1",[deposit.journalEntryId])).rows[0].d,"2026-12-22");
+    await withCustomerPortalFinanceSavepoint(client,()=>approve(client,p2,202,"fixture-owner"));
+    const final=await withCustomerPortalFinanceSavepoint(client,()=>settle(client,p2));
+    assert.equal(final.netAmount,58.5);
+    assert.equal(await count("bank_mutations"),3);
+    assert.equal(await count("customer_portal_settlement_batches"),2);
+    assert.equal(await count("customer_portal_settlement_items"),2);
+    assert.deepEqual((await client.query("select account_id,sum(debit-credit)::text as balance from accounting_entry_lines where entry_id=any($1::int[]) group by account_id order by account_id",[[paidInvoice,deposit.journalEntryId,final.journalEntryId]])).rows,[
+      {account_id:11,balance:"0.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"97.50"},{account_id:16,balance:"2.50"}
+    ]);
+    assert.equal(await count("accounting_entries"),5);
     await client.query("ROLLBACK");
-    console.log("CP-019B ACTUAL_CANONICAL_INVOICE_GL_PASS (disposable schema fixture; settlement/reversal posting excluded)");
+    console.log("CP019B_ACTUAL_BANK_EVIDENCE_DP_FINAL_AR_GL_ROLLBACK_PASS");
   }finally{
     await client.query("ROLLBACK").catch(()=>{});
     await client.end().catch(()=>{});

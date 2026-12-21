@@ -1,247 +1,156 @@
-import pg from "pg";
+import type pg from "pg";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { postCustomerPortalSettlementAtomic, type AtomicPostingClient } from "./accounting.js";
 import type { FinanceProjectConfig } from "./financeProjectConfigResolver.js";
 
-type QueryClient = Pick<pg.PoolClient, "query">;
-
+type QueryClient = pg.PoolClient;
 export type CustomerPortalSettlementInput = {
-  paymentId: number;
-  companyId: number;
-  providerCode: string;
-  providerReference: string | null;
-  settlementDate: string;
-  grossAmount: number;
-  config: FinanceProjectConfig;
+  paymentId: number; companyId: number; providerCode: string; providerReference: string | null;
+  settlementDate: string; // payment confirmation date; the imported bank date drives GL
+  grossAmount: number; config: FinanceProjectConfig;
 };
-
 export type CustomerPortalSettlementResult = {
-  settlementId: number;
-  journalEntryId: number;
-  publicMutationId: number;
-  skipped: boolean;
-  grossAmount: number;
-  mdrAmount: number;
-  netAmount: number;
+  settlementId: number; journalEntryId: number; publicMutationId: number;
+  skipped: boolean; grossAmount: number; mdrAmount: number; netAmount: number;
 };
-
-function money(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+const review=(reason:string)=>new Error("CUSTOMER_PORTAL_MANUAL_REVIEW: "+reason);
+const money=(v:number)=>Math.round((v+Number.EPSILON)*100)/100;
+function amounts(input:CustomerPortalSettlementInput) {
+  const {grossAmount:g,config:c}=input;
+  if(!Number.isSafeInteger(input.paymentId)||input.paymentId<=0||input.companyId!==1||
+     !Number.isSafeInteger(c.bankAccountId)||c.bankAccountId<=0||c.currency!=="IDR"||
+     !input.providerCode.trim()||!input.providerReference?.trim()||
+     !/^\d{4}-\d{2}-\d{2}$/.test(input.settlementDate)||
+     ![g,c.mdrRate,c.fixedProviderFee,c.feeTaxRate].every(Number.isFinite)||
+     g<=0||money(g)!==g||c.mdrRate<0||c.fixedProviderFee<0||c.feeTaxRate<0||
+     (c.feeTaxInclusive&&c.feeTaxRate>0)) throw review("settlement configuration or identity invalid");
+  const mdr=money(g*c.mdrRate),fixed=money(c.fixedProviderFee),tax=money((mdr+fixed)*c.feeTaxRate);
+  const fee=money(mdr+fixed+tax),net=money(g-fee);
+  if(net<=0||!Number.isSafeInteger(Math.round(g*100))) throw review("settlement amounts invalid");
+  return {g,mdr,fixed,tax,fee,net};
 }
-
-function requireAmount(value: number, field: string): number {
-  const result = money(value);
-  if (!Number.isFinite(result) || result <= 0) throw new Error(`SETTLEMENT_${field}_INVALID`);
-  return result;
+async function lockPayment(client:QueryClient,input:CustomerPortalSettlementInput) {
+  // Same advisory lock and transaction in approval and settlement; bank row
+  // locks serialize competing payments. Caller already owns invoice/payment lock.
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))",["customer-portal-settlement:"+input.paymentId]);
+  const p=await client.query(`SELECT p.id FROM payments p
+    JOIN customer_payment_finance_events e ON e.source_payment_id=p.id
+    WHERE p.id=$1 AND p.company_id=$2 AND p.status='paid' AND p.amount=$3
+      AND e.company_id=$2 AND e.source_project='customer_portal' AND e.event_type='payment_confirmed'
+      AND e.payment_provider=$4 AND e.provider_reference=$5 AND e.amount=$3 AND e.currency='IDR'
+    FOR UPDATE OF p`,[input.paymentId,input.companyId,input.grossAmount,input.providerCode,input.providerReference]);
+  if(p.rows.length!==1) throw review("payment evidence mismatch");
 }
-
-/**
- * Customer Portal settlement owner. It uses only public accounting and
- * Customer Portal settlement tables; it never calls sport_center.*.
- */
-export async function settleCustomerPortalPayment(
-  client: QueryClient,
-  input: CustomerPortalSettlementInput,
-): Promise<CustomerPortalSettlementResult> {
-  const grossAmount = requireAmount(input.grossAmount, "GROSS_AMOUNT");
-  const mdrAmount = money(grossAmount * input.config.mdrRate);
-  const fixedFee = money(input.config.fixedProviderFee);
-  const feeTax = money(input.config.feeTaxRate * (mdrAmount + fixedFee));
-  const netAmount = money(grossAmount - mdrAmount - fixedFee - feeTax);
-  if (netAmount <= 0) throw new Error("SETTLEMENT_NET_AMOUNT_INVALID");
-
-  const canonicalKey = `customer_portal:payment:${input.paymentId}`;
-  const mutationKey = `CP-PAY-${input.paymentId}`;
-
-  await client.query(
-    `SELECT pg_advisory_xact_lock(hashtext($1))`,
-    [`customer-portal-settlement:${canonicalKey}`],
-  );
-  const existing = await client.query<{
-    settlement_id: string;
-    journal_entry_id: number;
-    public_mutation_id: number;
-    gross_amount: string;
-    mdr_amount: string;
-    net_amount: string;
-  }>(
-    `SELECT b.id AS settlement_id, b.settlement_journal_id AS journal_entry_id,
-            b.canonical_bank_mutation_id AS public_mutation_id,
-            b.gross_amount, b.mdr_amount, b.net_amount
-       FROM customer_portal_settlement_batches b
-       JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
-      WHERE i.payment_id=$1
-      FOR UPDATE OF b`,
-    [input.paymentId],
-  );
-  if (existing.rows[0]) {
-    const row = existing.rows[0];
-    if (
-      Number(row.gross_amount) !== grossAmount ||
-      Number(row.mdr_amount) !== mdrAmount ||
-      Number(row.net_amount) !== netAmount
-    ) {
-      throw new Error("SETTLEMENT_IDEMPOTENCY_CONFLICT");
-    }
-    return {
-      settlementId: Number(row.settlement_id),
-      journalEntryId: Number(row.journal_entry_id),
-      publicMutationId: Number(row.public_mutation_id),
-      skipped: true,
-      grossAmount,
-      mdrAmount,
-      netAmount,
-    };
+async function importEvidence(client:QueryClient,input:CustomerPortalSettlementInput,mutationId:number,net:number) {
+  const r=await client.query(`SELECT m.*,m.transaction_date::text AS bank_date,
+    i.id AS original_id,i.unique_key AS original_key,i.description AS original_description,
+    i.credit AS original_credit,i.debit AS original_debit,i.bank_account_id AS original_account,
+    i.transaction_date::text AS original_date,i.journal_entry_id AS original_journal,
+    i.status AS original_status,i.linked_transaction_type AS original_linked_type,
+    i.linked_transaction_id AS original_linked_id,b.company_id AS batch_company
+    FROM bank_mutations m JOIN bank_mutation_imports i ON i.id=m.import_row_id AND i.import_batch_id=m.import_batch_id
+    JOIN bank_mutation_import_batches b ON b.id=i.import_batch_id
+    WHERE m.id=$1 FOR UPDATE OF m,i,b`,[mutationId]);
+  const m=r.rows[0];
+  // Exact statement token: not gateway metadata, a fuzzy name, or an amount-only match.
+  const tokens=String(m?.original_description??"").split(/[^A-Za-z0-9_-]+/);
+  if(r.rows.length!==1||!m||m.source!=="bank_import"||m.company_id!==input.companyId||
+     m.batch_company!==input.companyId||m.bank_account_id!==input.config.bankAccountId||
+     m.original_account!==input.config.bankAccountId||m.direction!=="IN"||
+     m.original_credit==null||m.original_debit==null||Number(m.credit_amount)!==net||
+     Number(m.debit_amount)!==0||Number(m.amount)!==net||Number(m.original_credit)!==net||
+     Number(m.original_debit)!==0||!m.original_key||m.original_key!==m.mutation_key||
+     !m.bank_date||m.original_date!==m.bank_date||m.bank_date<input.settlementDate||
+     ["REJECTED","DUPLICATE"].includes(m.original_status)||
+     !tokens.includes(input.providerReference!)) throw review("independent bank statement evidence mismatch");
+  return m;
+}
+function assertUnposted(m:Record<string,unknown>) {
+  if(m.journal_entry_id!=null||m.original_journal!=null||m.accounting_posted===true||
+     m.linked_transaction_id!=null||m.original_linked_id!=null||
+     !["unmatched","matched","auto_matched"].includes(String(m.status))) throw review("bank mutation already linked or accounted");
+}
+/** Internal contract for an authenticated, authorized Finance approval caller.
+ * Deliberately not a public endpoint/OTP bypass. No posting occurs here. */
+export async function approveCustomerPortalSettlementEvidence(
+  client:QueryClient,input:CustomerPortalSettlementInput,mutationId:number,actor:string,
+):Promise<void> {
+  if(!actor.trim()||!Number.isSafeInteger(mutationId)||mutationId<=0) throw review("approval actor or mutation missing");
+  const a=amounts(input);
+  await lockPayment(client,input);
+  const m=await importEvidence(client,input,mutationId,a.net);
+  assertUnposted(m);
+  const matches=await client.query(`SELECT id,candidate_type,candidate_source,candidate_id,status
+    FROM bank_reconciliation_matches WHERE (mutation_id=$1 OR
+    (candidate_type='customer_portal_payment' AND candidate_source='public.payments' AND candidate_id=$2))
+    AND status IN ('approved','candidate','matched') FOR UPDATE`,[mutationId,input.paymentId]);
+  if(matches.rows.length||m.approved_at||m.approved_by) throw review("existing bank approval requires review");
+  await client.query(`INSERT INTO bank_reconciliation_matches
+    (mutation_id,candidate_type,candidate_source,candidate_id,status,amount_match,order_id_match,match_reason)
+    VALUES($1,'customer_portal_payment','public.payments',$2,'approved',true,true,'Exact independent statement reference')`,[mutationId,input.paymentId]);
+  await client.query("UPDATE bank_mutations SET approved_by=$2,approved_at=NOW(),updated_at=NOW() WHERE id=$1",[mutationId,actor]);
+  await client.query(`INSERT INTO bank_reconciliation_audit(mutation_id,action,actor,meta)
+    VALUES($1,'CUSTOMER_PORTAL_SETTLEMENT_EVIDENCE_APPROVED',$2,jsonb_build_object('payment_id',$3::int,'source','public.payments'))`,[mutationId,actor,input.paymentId]);
+}
+/** Post once, against previously approved independent bank evidence only. */
+export async function settleCustomerPortalPayment(client:QueryClient,input:CustomerPortalSettlementInput):Promise<CustomerPortalSettlementResult> {
+  const a=amounts(input);
+  await lockPayment(client,input);
+  const approvals=await client.query(`SELECT mutation_id FROM bank_reconciliation_matches
+    WHERE candidate_type='customer_portal_payment' AND candidate_source='public.payments'
+     AND candidate_id=$1 AND status='approved' AND amount_match AND order_id_match FOR UPDATE`,[input.paymentId]);
+  if(approvals.rows.length!==1) throw review("unique approved independent bank mutation required");
+  const mutationId=Number(approvals.rows[0].mutation_id);
+  const m=await importEvidence(client,input,mutationId,a.net);
+  const audit=await client.query(`SELECT id FROM bank_reconciliation_audit WHERE mutation_id=$1
+    AND action='CUSTOMER_PORTAL_SETTLEMENT_EVIDENCE_APPROVED' AND actor=$2
+    AND meta->>'payment_id'=$3 AND meta->>'source'='public.payments' FOR SHARE`,[mutationId,m.approved_by,String(input.paymentId)]);
+  if(!m.approved_at||!String(m.approved_by??"").trim()||audit.rows.length!==1) throw review("settlement approval audit missing");
+  const others=await client.query("SELECT id FROM bank_reconciliation_matches WHERE mutation_id=$1 AND status='approved' FOR UPDATE",[mutationId]);
+  if(others.rows.length!==1)throw review("bank mutation approval ambiguous");
+  const key="customer_portal:payment:"+input.paymentId;
+  const existing=await client.query(`SELECT b.*,i.payment_id,i.gross_amount AS item_gross,i.status AS item_status,
+    b.settlement_date::text AS bank_date
+    FROM customer_portal_settlement_batches b JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
+    WHERE i.payment_id=$1 OR b.canonical_bank_mutation_id=$2 OR b.canonical_key=$3 FOR UPDATE OF b,i`,[input.paymentId,mutationId,key]);
+  const prior=existing.rows[0];
+  if(existing.rows.length>1)throw review("settlement identity ambiguous");
+  if(prior){
+    if(prior.company_id!==input.companyId||prior.provider_code!==input.providerCode||
+      String(prior.bank_account_id)!==String(input.config.bankAccountId)||prior.bank_date!==m.bank_date||
+      Number(prior.payment_id)!==input.paymentId||prior.canonical_key!==key||
+      prior.canonical_bank_mutation_id!==mutationId||prior.status!=="reconciled"||prior.item_status!=="active"||
+      Number(prior.item_gross)!==a.g||Number(prior.gross_amount)!==a.g||Number(prior.mdr_amount)!==a.mdr||
+      Number(prior.fixed_fee_amount)!==a.fixed||Number(prior.fee_tax_amount)!==a.tax||Number(prior.net_amount)!==a.net||
+      !prior.settlement_journal_id||m.journal_entry_id!==prior.settlement_journal_id||
+      m.original_journal!==prior.settlement_journal_id||m.linked_transaction_type!=="customer_portal_payment"||
+      m.linked_transaction_id!==input.paymentId||m.original_linked_type!=="customer_portal_payment"||
+      m.original_linked_id!==input.paymentId||m.status!=="approved"||m.accounting_posted!==true) throw review("settlement replay conflict");
+  }else assertUnposted(m);
+  const journalEntryId=await postCustomerPortalSettlementAtomic(drizzle(client) as unknown as AtomicPostingClient,{
+    companyId:input.companyId,paymentId:input.paymentId,mutationId,bankAccountId:input.config.bankAccountId,
+    bankCoaId:input.config.accountIds.RECEIVING_BANK??0,feeCoaId:input.config.accountIds.MDR_EXPENSE??0,
+    providerCode:input.providerCode,settlementDate:m.bank_date,gross:a.g,net:a.net,fee:a.fee,actor:m.approved_by,
+  });
+  if(prior&&prior.settlement_journal_id!==journalEntryId)throw review("settlement journal replay conflict");
+  let settlementId=Number(prior?.id);
+  if(!prior){
+    const b=await client.query(`INSERT INTO customer_portal_settlement_batches
+      (company_id,provider_code,bank_account_id,settlement_date,gross_amount,mdr_amount,fixed_fee_amount,fee_tax_amount,
+       net_amount,status,settlement_journal_id,canonical_bank_mutation_id,canonical_key)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'reconciled',$10,$11,$12) RETURNING id`,
+      [input.companyId,input.providerCode,String(input.config.bankAccountId),m.bank_date,a.g,a.mdr,a.fixed,a.tax,a.net,journalEntryId,mutationId,key]);
+    settlementId=Number(b.rows[0].id);
+    await client.query("INSERT INTO customer_portal_settlement_items(settlement_id,payment_id,gross_amount) VALUES($1,$2,$3)",[settlementId,input.paymentId,a.g]);
+    await client.query(`UPDATE bank_mutations SET status='approved',accounting_posted=true,journal_entry_id=$2,
+      reconciliation_status='MATCHED',linked_transaction_type='customer_portal_payment',linked_transaction_id=$3,updated_at=NOW()
+      WHERE id=$1`,[mutationId,journalEntryId,input.paymentId]);
+    await client.query(`UPDATE bank_mutation_imports SET status='IMPORTED',journal_entry_id=$2,
+      reconciliation_status='MATCHED',linked_transaction_type='customer_portal_payment',linked_transaction_id=$3
+      WHERE id=$1`,[m.original_id,journalEntryId,input.paymentId]);
+    await client.query(`INSERT INTO bank_reconciliation_audit(mutation_id,action,actor,meta)
+      VALUES($1,'CUSTOMER_PORTAL_SETTLEMENT_POSTED',$2,jsonb_build_object('payment_id',$3::int,'journal_id',$4::int))`,
+      [mutationId,m.approved_by,input.paymentId,journalEntryId]);
   }
-
-  const settings = await client.query<{ ar_account_id: number }>(
-    `SELECT ar_account_id FROM accounting_settings
-      WHERE company_id=$1 OR company_id IS NULL
-      ORDER BY company_id NULLS LAST, id
-      LIMIT 1`,
-    [input.companyId],
-  );
-  const arAccountId = Number(settings.rows[0]?.ar_account_id);
-  const bankAccountId = input.config.accountIds.RECEIVING_BANK;
-  const mdrAccountId = input.config.accountIds.MDR_EXPENSE;
-  if (!arAccountId || !bankAccountId || !mdrAccountId) {
-    throw new Error("BLOCKED_CONFIG_SETTLEMENT_COA_MISSING");
-  }
-
-  const journal = await client.query<{ id: number }>(
-    `SELECT id FROM accounting_journals
-      WHERE code='BNK-CST' AND is_active
-        AND (company_id=$1 OR company_id IS NULL)
-      ORDER BY company_id NULLS LAST, id LIMIT 1`,
-    [input.companyId],
-  );
-  const journalId = Number(journal.rows[0]?.id);
-  if (!journalId) throw new Error("BLOCKED_CONFIG_SETTLEMENT_JOURNAL_MISSING");
-
-  const entry = await client.query<{ id: number }>(
-    `INSERT INTO accounting_entries
-      (company_id, entry_number, journal_id, date, ref, description,
-       payment_method, payment_provider, status, source, source_id,
-       source_event_id, total_debit, total_credit, source_module,
-       source_table, posted_at)
-       VALUES ($1,$2,$3,$4::date,$5,$6,'qris',$7,'draft','sales_payment',$8,
-              NULL,$9,$9,'central_finance','payments',NULL)
-     RETURNING id`,
-    [
-      input.companyId,
-      mutationKey,
-      journalId,
-      input.settlementDate,
-      mutationKey,
-      `Customer Portal settlement ${mutationKey}`,
-      input.providerCode,
-      input.paymentId,
-      grossAmount,
-    ],
-  );
-  let journalEntryId = Number(entry.rows[0]?.id);
-  if (!journalEntryId) {
-    const existingEntry = await client.query<{ id: number }>(
-      `SELECT id FROM accounting_entries
-        WHERE source='sales_payment' AND source_id=$1
-        FOR UPDATE`,
-      [input.paymentId],
-    );
-    journalEntryId = Number(existingEntry.rows[0]?.id);
-  }
-  if (!journalEntryId) throw new Error("SETTLEMENT_JOURNAL_NOT_CREATED");
-
-  const lineCount = await client.query<{ count: string }>(
-    `SELECT COUNT(*)::text AS count FROM accounting_entry_lines WHERE entry_id=$1`,
-    [journalEntryId],
-  );
-  if (Number(lineCount.rows[0]?.count) === 0) {
-    await client.query(
-      `INSERT INTO accounting_entry_lines
-        (entry_id, account_id, description, debit, credit)
-       VALUES
-        ($1,$2,$3,$4,0),
-        ($1,$5,$6,$7,0),
-        ($1,$8,$9,0,$10)`,
-      [
-        journalEntryId, bankAccountId, `Paylabs settlement net ${mutationKey}`, netAmount,
-        mdrAccountId, `Paylabs MDR ${mutationKey}`, mdrAmount + fixedFee + feeTax,
-        arAccountId, `Customer Portal payment ${mutationKey}`, grossAmount,
-      ],
-    );
-  }
-  await client.query(
-    `UPDATE accounting_entries
-        SET status='posted', posted_at=COALESCE(posted_at,NOW())
-      WHERE id=$1 AND status='draft'`,
-    [journalEntryId],
-  );
-
-  const batch = await client.query<{ id: string }>(
-    `INSERT INTO customer_portal_settlement_batches
-      (company_id,provider_code,bank_account_id,settlement_date,
-       gross_amount,mdr_amount,fixed_fee_amount,fee_tax_amount,net_amount,
-       settlement_journal_id,canonical_key)
-     VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11)
-     ON CONFLICT (canonical_key) DO UPDATE SET updated_at=NOW()
-     RETURNING id`,
-    [
-      input.companyId, input.providerCode, String(input.config.bankAccountId),
-      input.settlementDate, grossAmount, mdrAmount, fixedFee, feeTax, netAmount,
-      journalEntryId, canonicalKey,
-    ],
-  );
-  const settlementId = Number(batch.rows[0]?.id);
-  if (!settlementId) throw new Error("SETTLEMENT_BATCH_NOT_CREATED");
-
-  const mutation = await client.query<{ id: number }>(
-    `INSERT INTO public.bank_mutations
-      (bank_account_id,transaction_date,description,credit_amount,debit_amount,
-       amount,direction,mutation_key,normalized_description,provider_name,
-       provider_order_id,status,company_id,source,source_classification,
-       source_app,source_module,source_table,source_id,accounting_posted,
-       journal_entry_id,canonical_key)
-     VALUES ($1,$2::date,$3,$4,0,$4,'IN',$5,$3,$6,$7,'unmatched',$8,
-             'customer_portal_settlement','actual_bank_mutation','customer_portal',
-             'central_finance','payments',$9,TRUE,$10,$11)
-     ON CONFLICT DO NOTHING
-     RETURNING id`,
-    [
-      String(input.config.bankAccountId), input.settlementDate,
-      `Paylabs ${input.providerCode} settlement ${mutationKey}`, netAmount,
-      mutationKey, input.providerCode, input.providerReference, input.companyId,
-      input.paymentId, journalEntryId, canonicalKey,
-    ],
-  );
-  let publicMutationId = Number(mutation.rows[0]?.id);
-  if (!publicMutationId) {
-    const existingMutation = await client.query<{ id: number }>(
-      `SELECT id FROM public.bank_mutations WHERE canonical_key=$1 FOR UPDATE`,
-      [canonicalKey],
-    );
-    publicMutationId = Number(existingMutation.rows[0]?.id);
-  }
-  if (!publicMutationId) throw new Error("SETTLEMENT_PUBLIC_MUTATION_NOT_CREATED");
-
-  await client.query(
-    `INSERT INTO customer_portal_settlement_items
-      (settlement_id,payment_id,gross_amount)
-     VALUES ($1,$2,$3)
-     ON CONFLICT (payment_id) DO NOTHING`,
-    [settlementId, input.paymentId, grossAmount],
-  );
-  await client.query(
-    `UPDATE customer_portal_settlement_batches
-        SET canonical_bank_mutation_id=$2, updated_at=NOW()
-      WHERE id=$1`,
-    [settlementId, publicMutationId],
-  );
-
-  return {
-    settlementId,
-    journalEntryId,
-    publicMutationId,
-    skipped: false,
-    grossAmount,
-    mdrAmount,
-    netAmount,
-  };
+  return {settlementId,journalEntryId,publicMutationId:mutationId,skipped:!!prior,grossAmount:a.g,mdrAmount:a.mdr,netAmount:a.net};
 }

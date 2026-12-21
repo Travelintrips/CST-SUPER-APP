@@ -722,6 +722,9 @@ router.post("/documents/:id/action", async (req, res) => {
       break;
     }
     case "cancel_invoice": {
+      const cp = await db.execute(sql`SELECT id FROM accounting_entries
+        WHERE source='sales_invoice' AND source_id=${doc.id} AND source_module='customer_portal'`);
+      if (cp.rows.length) return res.status(409).json({message:"Customer Portal: gunakan pembatalan dokumen dengan reversal atomik; pembayaran memerlukan review refund."});
       if (doc.invoiceStatus !== "invoiced") {
         return res.status(400).json({ message: "Hanya invoice yang sudah diposting yang bisa dibatalkan" });
       }
@@ -806,6 +809,8 @@ router.post("/documents/:id/action", async (req, res) => {
         docNumber: doc.docNumber,
         customerName: doc.customerName,
         companyId: doc.companyId ?? null,
+        actorId,
+        reason: typeof reversalReason === "string" ? reversalReason : typeof cancelReason === "string" ? cancelReason : null,
       });
     });
   } else {

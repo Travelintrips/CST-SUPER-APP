@@ -61,6 +61,11 @@ export async function runCustomerPortalSettlementMigration(): Promise<void> {
     )
   `);
   await db.execute(sql`
+    CREATE UNIQUE INDEX IF NOT EXISTS customer_portal_settlement_bank_mutation_uidx
+      ON customer_portal_settlement_batches(canonical_bank_mutation_id)
+      WHERE canonical_bank_mutation_id IS NOT NULL
+  `);
+  await db.execute(sql`
     CREATE INDEX IF NOT EXISTS customer_portal_settlement_items_settlement_idx
       ON customer_portal_settlement_items (settlement_id)
   `);

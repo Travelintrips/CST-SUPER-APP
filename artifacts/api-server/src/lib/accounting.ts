@@ -418,6 +418,11 @@ async function _postEntryCore(
         items.map(l => [l.accountId, Number(l.debit).toFixed(2), Number(l.credit).toFixed(2)].join(":")).sort().join("|");
       if (existing.status !== "posted" || existing.companyId !== input.companyId ||
           existing.journalId !== input.journalId || existing.ref !== (input.ref ?? null) ||
+          String(existing.date) !== input.date.toISOString().slice(0,10) ||
+          (input.sourceEventId != null && existing.sourceEventId !== input.sourceEventId) ||
+          (input.sourceModule != null && existing.sourceModule !== input.sourceModule) ||
+          (input.bankAccountId != null && String(existing.bankAccountId) !== String(input.bankAccountId)) ||
+          (input.paymentProvider != null && existing.paymentProvider !== input.paymentProvider) ||
           Number(existing.totalDebit) !== round2(input.lines.reduce((sum,l)=>sum+l.debit,0)) ||
           Number(existing.totalCredit) !== round2(input.lines.reduce((sum,l)=>sum+l.credit,0)) ||
           lines.length !== input.lines.length || signature(lines) !== signature(input.lines)) {
@@ -563,7 +568,7 @@ async function _postEntryCore(
   const PERIOD_LOCK_EXEMPT_SOURCES = new Set([
     "closing_entry", "reversal", "bank_reconciliation_void",
   ]);
-  if (input.companyId && input.date && !PERIOD_LOCK_EXEMPT_SOURCES.has(source)) {
+  if (input.companyId && input.date && (strictAtomic || !PERIOD_LOCK_EXEMPT_SOURCES.has(source))) {
     try {
       const d = input.date;
       const year  = d.getFullYear();
@@ -761,7 +766,7 @@ async function _postEntryCore(
     })).digest("hex");
     await client.execute(sql`
       INSERT INTO ledger_events (company_id,event_type,period,entry_id,actor,payload)
-      VALUES (${requireAccountingCompanyId(input.companyId)},'POST',${period},
+      VALUES (${requireAccountingCompanyId(input.companyId)},${source === "reversal" ? "REVERSE" : "POST"},${period},
               ${entry.id},${input.createdById ?? null},${payload}::jsonb)
     `);
     await client.execute(sql`
@@ -1734,9 +1739,97 @@ export async function postCustomerPortalSalesInvoiceAtomic(
   }
   const entry = await _postEntryCore(client,{
     source:"sales_invoice",sourceId:args.salesDocId,companyId,journalId,date,
+    sourceModule:"customer_portal",sourceEventId:`customer_portal:invoice:${args.salesDocId}`,
     ref:args.docNumber,description:`Faktur penjualan ${args.docNumber}`,lines,
   },"SAL","posted",true);
   return entry.id;
+}
+
+/**
+ * Strict Customer Portal journal for a single payment settled against an
+ * independently imported and approved bank mutation. The settlement owner
+ * checks the evidence before invoking this posting function in the same tx.
+ */
+export async function postCustomerPortalSettlementAtomic(
+  client: AtomicPostingClient,
+  args: {
+    paymentId:number; mutationId:number; companyId:number; bankAccountId:number;
+    bankCoaId:number; feeCoaId:number; gross:number; net:number; fee:number;
+    providerCode:string; settlementDate:string; actor:string;
+  },
+): Promise<number> {
+  const companyId=requireAccountingCompanyId(args.companyId);
+  const amounts=[args.gross,args.net,args.fee];
+  if (![args.paymentId,args.mutationId,args.bankAccountId].every(id=>Number.isSafeInteger(id)&&id>0) ||
+      !args.actor.trim() || !args.providerCode.trim() ||
+      amounts.some(v=>!Number.isFinite(v)||v<0||round2(v)!==v) ||
+      args.gross<=0 || args.net<=0 || round2(args.net+args.fee)!==args.gross) {
+    throw new Error("CUSTOMER_PORTAL_SETTLEMENT_JOURNAL_AMOUNT_INVALID");
+  }
+  const date=new Date(`${args.settlementDate}T00:00:00Z`);
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0,10)!==args.settlementDate) throw new Error("CUSTOMER_PORTAL_SETTLEMENT_DATE_INVALID");
+  const s=await client.execute(sql`
+    SELECT ar_account_id,bank_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE
+  `);
+  const settings=s.rows as Array<{ar_account_id:number;bank_journal_id:number}>;
+  if(settings.length!==1||!settings[0]?.ar_account_id||!settings[0]?.bank_journal_id) throw new Error("BLOCKED_CONFIG_SETTLEMENT_SETTINGS");
+  const {ar_account_id:ar,bank_journal_id:journalId}=settings[0];
+  const ids=[ar,args.bankCoaId,...(args.fee>0?[args.feeCoaId]:[])];
+  if(ids.some(x=>!Number.isInteger(x)||x<=0)||new Set(ids).size!==ids.length) throw new Error("BLOCKED_CONFIG_SETTLEMENT_COA");
+  const coa=await client.execute(sql`
+    SELECT id,type FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header
+     AND status='ACTIVE' AND id IN (${sql.join(ids.map(x=>sql`${x}`),sql`, `)}) FOR SHARE
+  `);
+  const roles=new Map((coa.rows as Array<{id:number;type:string}>).map(x=>[Number(x.id),x.type]));
+  if(roles.get(ar)!=="asset"||roles.get(args.bankCoaId)!=="asset"||(args.fee>0&&roles.get(args.feeCoaId)!=="expense")) throw new Error("BLOCKED_CONFIG_SETTLEMENT_COA");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='bank' FOR SHARE`);
+  if(j.rows.length!==1) throw new Error("BLOCKED_CONFIG_SETTLEMENT_JOURNAL");
+  const ref=`CP-PAY-${args.paymentId}`;
+  const lines:PostingLine[]=[{accountId:args.bankCoaId,debit:args.net,credit:0,description:`Bank settlement ${ref}`}];
+  if(args.fee>0)lines.push({accountId:args.feeCoaId,debit:args.fee,credit:0,description:`Biaya provider ${ref}`});
+  lines.push({accountId:ar,debit:0,credit:args.gross,description:`Pelunasan piutang ${ref}`});
+  const e=await _postEntryCore(client,{source:"sales_payment",sourceId:args.paymentId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:payment:${args.paymentId}:bank_mutation:${args.mutationId}`,
+    companyId,journalId,date,ref,description:`Customer Portal settlement ${ref}`,
+    paymentMethod:"qris",paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,lines},"BNK","posted",true);
+  return e.id;
+}
+
+/**
+ * Reverse only an unpaid Customer Portal invoice. A receipt or pending payment
+ * requires its own approved refund/reconciliation, not a sales reversal.
+ * Caller owns the cancellation transaction and the authenticated actor.
+ */
+export async function postCustomerPortalInvoiceReversalAtomic(
+  client: AtomicPostingClient,
+  args:{salesDocId:number;companyId:number;docNumber:string;reversalDate:string;actor:string;reason:string},
+):Promise<number> {
+  const companyId=requireAccountingCompanyId(args.companyId);
+  if(!args.actor.trim()||!args.reason.trim()||!Number.isSafeInteger(args.salesDocId)||args.salesDocId<=0) throw new Error("CUSTOMER_PORTAL_REVERSAL_APPROVAL_REQUIRED");
+  const date=new Date(`${args.reversalDate}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_DATE_INVALID");
+  const docs=await client.execute(sql`SELECT id,company_id,doc_number,amount_paid,status FROM sales_documents WHERE id=${args.salesDocId} FOR UPDATE`);
+  const doc=docs.rows[0] as {company_id:number;doc_number:string;amount_paid:string;status:string}|undefined;
+  if(docs.rows.length!==1||doc?.company_id!==companyId||doc.doc_number!==args.docNumber||doc.status!=="cancelled"||doc.amount_paid==null||Number(doc.amount_paid)!==0) throw new Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
+  const active=await client.execute(sql`SELECT id FROM payments WHERE ref_kind='sales' AND ref_id=${args.salesDocId} AND status IN ('pending','paid') FOR UPDATE`);
+  if(active.rows.length)throw new Error("CUSTOMER_PORTAL_REVERSAL_PAYMENT_REQUIRES_REVIEW");
+  const orig=await client.execute(sql`SELECT id,journal_id,ref,date::text,status,total_debit,total_credit,source_module,source_event_id
+    FROM accounting_entries WHERE company_id=${companyId} AND source='sales_invoice' AND source_id=${args.salesDocId} FOR UPDATE`);
+  const entry=orig.rows[0] as {id:number;journal_id:number;ref:string;date:string;status:string;total_debit:string;total_credit:string;source_module:string;source_event_id:string}|undefined;
+  if(orig.rows.length!==1||!entry||entry.status!=="posted"||entry.ref!==args.docNumber||entry.source_module!=="customer_portal"||entry.source_event_id!==`customer_portal:invoice:${args.salesDocId}`||entry.date>args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_ORIGINAL_CONFLICT");
+  const journal=await client.execute(sql`SELECT id FROM accounting_journals WHERE company_id=${companyId} AND id=${entry.journal_id} AND type='sales' AND is_active FOR SHARE`);
+  if(journal.rows.length!==1)throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_REVERSAL_JOURNAL");
+  const entries=await client.select({accountId:accountingEntryLinesTable.accountId,debit:accountingEntryLinesTable.debit,credit:accountingEntryLinesTable.credit}).from(accountingEntryLinesTable).where(eq(accountingEntryLinesTable.entryId,entry.id));
+  const lines=entries.map(l=>({accountId:l.accountId,debit:Number(l.credit),credit:Number(l.debit),description:`Reversal ${args.docNumber}`}));
+  const totalDebit=round2(lines.reduce((sum,l)=>sum+l.debit,0)), totalCredit=round2(lines.reduce((sum,l)=>sum+l.credit,0));
+  if(!lines.length||lines.some(l=>!Number.isFinite(l.debit)||!Number.isFinite(l.credit)||l.debit<0||l.credit<0||round2(l.debit)!==l.debit||round2(l.credit)!==l.credit)||totalDebit<=0||totalDebit!==totalCredit||totalDebit!==Number(entry.total_credit)||totalCredit!==Number(entry.total_debit)) throw new Error("CUSTOMER_PORTAL_REVERSAL_LINES_CONFLICT");
+  const ids=[...new Set(lines.map(l=>l.accountId))];
+  const accounts=await client.execute(sql`SELECT id FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${sql.join(ids.map(id=>sql`${id}`),sql`, `)}) FOR SHARE`);
+  if(accounts.rows.length!==ids.length)throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_REVERSAL_COA");
+  const result=await _postEntryCore(client,{source:"reversal",sourceId:args.salesDocId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:invoice:${args.salesDocId}:reversal:${entry.id}`,companyId,journalId:entry.journal_id,date,
+    ref:args.docNumber,description:`Pembatalan invoice ${args.docNumber}: ${args.reason}`,createdById:args.actor,lines},"SAL","posted",true);
+  return result.id;
 }
 
 // ── Logistic serviceType → COA base code mapping ────────────────────────────
@@ -3445,8 +3538,23 @@ export async function postSalesInvoiceReversal(
     docNumber: string;
     customerName: string;
     companyId?: number | null;
+    actorId?: string | null;
+    reason?: string | null;
   },
 ): Promise<void> {
+  // CP-tagged invoice must never use the permissive legacy reversal.
+  const cp = await client.execute(sql`SELECT company_id FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${args.salesDocId}
+      AND source_module='customer_portal' FOR UPDATE`);
+  if (cp.rows.length) {
+    if (cp.rows.length!==1 || Number(cp.rows[0].company_id)!==args.companyId ||
+        !args.actorId || !args.reason) throw new Error("CUSTOMER_PORTAL_REVERSAL_APPROVAL_REQUIRED");
+    await postCustomerPortalInvoiceReversalAtomic(client,{
+      companyId:args.companyId!,salesDocId:args.salesDocId,docNumber:args.docNumber,
+      reversalDate:new Date().toISOString().slice(0,10),actor:args.actorId,reason:args.reason,
+    });
+    return;
+  }
   // Error harus propagate ke caller — tidak ada try/catch di sini.
   // Caller (sales.ts) sudah membungkus dalam db.transaction().
   const settings = await ensureAccountingSettings(args.companyId ?? undefined);
