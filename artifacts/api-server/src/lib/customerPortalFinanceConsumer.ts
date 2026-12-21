@@ -19,10 +19,11 @@ function manualReview(message: string): Error {
 }
 
 /** A manual event must be bound to the actual portal reservation, not a forged bank reference. */
-export function validateManualPaymentProvenance(e:any,p:any){
-  if(e.payment_method!=="portal_manual"&&e.payment_provider!=="portal_manual")return;
+export function validateManualPaymentProvenance(e:any,p:any,d:any){
+  if(e.payment_method!=="portal_manual"&&e.payment_provider!=="portal_manual"&&p.payment_method!=="portal_manual"&&p.raw?.source!=="customer_portal")return;
   if(e.payment_method!=="portal_manual"||e.payment_provider!=="portal_manual"||p.payment_method!=="portal_manual"||
     p.provider!=="paylabs"||p.payment_url||p.raw?.source!=="customer_portal"||
+    e.customer_id!==d.customer_id||e.product_scope!==d.product_scope||e.tax_rule_id!==d.tax_rate_id||e.tax_treatment!==d.tax_treatment||
     p.raw?.idempotencyKey!==e.provider_reference||p.provider_merchant_trade_no!==e.provider_reference||
     p.provider_order_id!==`portal-${e.sales_document_id}-${e.provider_reference}`||
     e.correlation_id!==`customer_portal:payment:${e.source_payment_id}:payment_confirmed`||
@@ -95,7 +96,7 @@ export async function processCustomerPortalFinance(options: {
                sd.grand_total, sd.doc_number, sd.customer_name, sd.invoice_date,
                sd.invoice_status, sd.amount_paid, sd.payment_status AS invoice_payment_status,
                p.ref_kind AS payment_ref_kind, p.ref_id AS payment_ref_id,
-               p.status AS payment_status, p.amount AS payment_amount, to_jsonb(p) AS payment_snapshot
+               p.status AS payment_status, p.amount AS payment_amount, to_jsonb(p) AS payment_snapshot, to_jsonb(sd) AS document_snapshot
           FROM customer_payment_finance_events e
           JOIN payments p ON p.id=e.source_payment_id
           LEFT JOIN sales_documents sd ON sd.id=e.sales_document_id
@@ -113,7 +114,7 @@ export async function processCustomerPortalFinance(options: {
           e.currency !== "IDR") {
         throw manualReview("company ownership mismatch");
       }
-      validateManualPaymentProvenance(e,e.payment_snapshot);
+      validateManualPaymentProvenance(e,e.payment_snapshot,e.document_snapshot);
       const totals = await loadCustomerPortalNetTotals(client,Number(e.sales_document_id),Number(e.company_id));
       try {
         reconcileCustomerPortalAr({grand_total:e.grand_total,amount_paid:e.amount_paid,payment_status:e.invoice_payment_status},

@@ -36,7 +36,7 @@ export async function callOwner(action:Action|"capability",body:object,companyId
   if(!response.ok)throw Error(response.status===403?"Akses Owner/OTP aktif diperlukan.":response.status===404?"Jalur Finance Owner belum diaktifkan.":"Data tidak dapat direkonsiliasi. Periksa bukti dan jurnal.");
   const data=await response.json();
   if(action==="capability"){if(data.eligible!==true)throw Error("Akses belum terverifikasi.");}
-  else if(action==="aging-gl"){if(data.scope!=="customer_portal"||data.companyId!==1||typeof data.reconciled!=="boolean"||!Array.isArray(data.rows)||!Array.isArray(data.issues))throw Error("Respons laporan tidak terverifikasi.");}
+  else if(action==="aging-gl"){if(data.scope!=="customer_portal"||data.companyId!==1||typeof data.reconciled!=="boolean"||typeof data.balanced!=="boolean"||typeof data.issuanceEventSchemaInstalled!=="boolean"||typeof data.unrecognizedInvoiceAmount!=="string"||data.reconciled&&(data.balanced!==true||data.issuanceEventSchemaInstalled!==true||data.unrecognizedInvoiceAmount!=="0.00")||!Array.isArray(data.rows)||!Array.isArray(data.issues))throw Error("Respons laporan tidak terverifikasi.");}
   else if(!Number.isSafeInteger(data.journalEntryId)||data.journalEntryId<=0||data.status!==({"recognize-invoice":"posted",reconcile:"posted","refund-reconcile":"refunded","credit-note":"credited","cancel-invoice":"cancelled","correct-fee":"corrected"}[action]))throw Error("Respons jurnal tidak terverifikasi.");
   return data;
 }

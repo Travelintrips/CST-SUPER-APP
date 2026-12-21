@@ -300,7 +300,11 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await client.query("update payments set provider_merchant_trade_no='forged-reference' where id=406");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/provenance mismatch/);
     await client.query("update payments set provider_merchant_trade_no='cp019d-manual-event' where id=406");
-    await client.query("update customer_payment_finance_events set tax_rate=.2 where source_payment_id=406");
+    await client.query("update customer_payment_finance_events set payment_method='qris',payment_provider='fixture' where source_payment_id=406");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/provenance mismatch/);
+    await client.query("update customer_payment_finance_events set payment_method='portal_manual',payment_provider='portal_manual',customer_id=43 where source_payment_id=406");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/provenance mismatch/);
+    await client.query("update customer_payment_finance_events set customer_id=42,tax_rate=.2 where source_payment_id=406");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/tax snapshot mismatch/);
     await client.query("update customer_payment_finance_events set tax_rate=.1 where source_payment_id=406");
     console.log("CP021_PAIRED_MANUAL_EVENT_PRODUCER_REPLAY_PROVENANCE_PASS");
@@ -483,6 +487,15 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await produceInvoice(portalDb,issued,false);
     await produceInvoice(portalDb,issued,true);
     assert.equal(await count("customer_portal_invoice_finance_events"),1);
+    await client.query("GRANT SELECT,INSERT,UPDATE,DELETE ON customer_portal_invoice_finance_events TO cp019d_reader");
+    await client.query("SET LOCAL ROLE cp019d_reader");
+    assert.equal(await count("customer_portal_invoice_finance_events"),0);
+    assert.equal((await client.query("UPDATE customer_portal_invoice_finance_events SET doc_number='forbidden'")).rowCount,0);
+    assert.equal((await client.query("DELETE FROM customer_portal_invoice_finance_events")).rowCount,0);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("INSERT INTO customer_portal_invoice_finance_events(sales_document_id) VALUES(999)")),/row-level security/);
+    await client.query("RESET ROLE");
+    assert.equal(await count("customer_portal_invoice_finance_events"),1);
+    console.log("CP021_INVOICE_EVENT_RLS_DENY_READ_WRITE_PASS");
     const pendingIssue=await aging(client,1,"2026-12-24");
     assert.equal(pendingIssue.issuanceEventSchemaInstalled,true);
     assert.equal(pendingIssue.reconciled,false);
@@ -509,6 +522,51 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(release.unrecognizedInvoiceAmount,"0.00");
     assert.equal(release.totalOutstanding,"170.00");assert.equal(release.glAr,"170.00");
     console.log("CP021_PAIRED_UNPAID_INVOICE_OWNER_AR_GL_ROLLBACK_RELEASE_GATE_PASS portal="+expectedPortal);
+
+    // Continue the SAME issued invoice with synthetic confirmed source rows
+    // and independent bank import rows. The actual Portal event writer,
+    // Owner action, consumer, settlement, refund, credit and report run here.
+    await client.query(`INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
+      (112,77,'2026-12-22','BANK-112','Settlement CP021-DP-907',40,0,8,'DRAFT'),
+      (113,77,'2026-12-23','BANK-113','Settlement CP021-FINAL-907',60,0,8,'DRAFT'),
+      (114,77,'2026-12-24','BANK-114','Refund CP021-FINAL-907 CP021-REFUND-907',0,15,8,'DRAFT');
+      INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
+      (212,1,8,'2026-12-22',40,0,40,'IN','BANK-112','bank_import',77,112,'unmatched'),
+      (213,1,8,'2026-12-23',60,0,60,'IN','BANK-113','bank_import',77,113,'unmatched'),
+      (214,1,8,'2026-12-24',0,15,15,'OUT','BANK-114','bank_import',77,114,'unmatched')`);
+    const sourceConfirmed=async(id,ref,amount,date,total,status)=>{
+      await client.query(`INSERT INTO payments(id,company_id,ref_kind,ref_id,status,amount,provider,provider_order_id,provider_merchant_trade_no,payment_method,raw,paid_at)
+        VALUES($1,1,'sales',907,'paid',$2,'paylabs','portal-907-'||$3,$3,'portal_manual',jsonb_build_object('source','customer_portal','idempotencyKey',$3::text),$4::timestamptz)`,[id,amount,ref,date]);
+      await client.query("UPDATE sales_documents SET amount_paid=$1,payment_status=$2::sales_payment_status WHERE id=907",[total,status]);
+      const doc=(await client.query("select * from sales_documents where id=907")).rows[0];
+      const pay=(await client.query("select * from payments where id=$1",[id])).rows[0];
+      await producePayment(portalDb,doc,pay,false);
+      await producePayment(portalDb,doc,pay,true);
+    };
+    const invoiceReport=async(expected)=>{
+      const rep=await aging(client,1,"2026-12-24");
+      assert.equal(rep.reconciled,true,JSON.stringify(rep.issues));assert.equal(rep.balanced,true);
+      assert.equal(rep.rows.find(x=>x.invoiceId===907).outstanding,expected);
+      assert.equal(rep.rows.find(x=>x.invoiceId===907).glAr,expected);
+      return rep;
+    };
+    await sourceConfirmed(960,"CP021-DP-907",40,"2026-12-21T00:00:00Z",40,"partial");
+    assert.ok((await aging(client,1,"2026-12-24")).issues.includes("UNSETTLED_PAYMENT:960"));
+    await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,960,212));
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,960,212))).replayed,true);
+    await invoiceReport("60.00");
+    await sourceConfirmed(961,"CP021-FINAL-907",60,"2026-12-22T00:00:00Z",100,"paid");
+    await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,961,213));
+    await invoiceReport("0.00");
+    await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,961,214,"CP021-REFUND-907","15.00"));
+    await invoiceReport("15.00");
+    await withCustomerPortalFinanceSavepoint(client,()=>creditNote(client,context,907,"CP021-CN-907","10.00","2026-12-24","Synthetic correction"));
+    const finalGate=await invoiceReport("5.00");
+    assert.equal(finalGate.totalOutstanding,"75.00");assert.equal(finalGate.glAr,"75.00");
+    assert.equal(finalGate.totalDebit,finalGate.totalCredit);
+    assert.equal((await client.query("select count(*)::int n from accounting_entries where source='sales_invoice' and source_id=907")).rows[0].n,1);
+    console.log("CP021_SAME_INVOICE_ISSUE_DP_FINAL_REFUND_CREDIT_NOTE_RECONCILIATION_GATE_PASS gross=100 paid=100 refund=15 credit=10 AR=5");
+
 
 
     await client.query("ROLLBACK");

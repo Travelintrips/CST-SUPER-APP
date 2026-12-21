@@ -62,7 +62,7 @@ async function lockInput(client:Client,paymentId:number){
      doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status)||
      payment.ref_kind!=="sales"||payment.ref_id!==doc.id||payment.status!=="paid"||Number(payment.amount)!==Number(e.amount))
      invalid("invoice or payment identity invalid");
-  validateManualPaymentProvenance(e,payment);
+  validateManualPaymentProvenance(e,payment,doc);
   const date=new Date(e.paid_at).toISOString().slice(0,10);
   const config=await resolveFinanceProjectConfigWithClient(client,{projectCode:"customer_portal",companyId:1,
     paymentMethod:e.payment_method,providerCode:e.payment_provider,effectiveDate:date});
