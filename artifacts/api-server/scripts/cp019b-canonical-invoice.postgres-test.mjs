@@ -240,7 +240,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         (106,77,'2026-12-23','BANK-106','Settlement cp019d-manual-event',60,0,8,'DRAFT'),
         (107,77,'2026-12-24','BANK-107','Refund PAYREF-405 REFUND-405',0,15,8,'DRAFT'),
         (108,77,'2026-12-24','BANK-108','Refund cp019d-manual-event WRONG-REF',0,60,8,'DRAFT'),
-        (109,77,'2026-12-24','BANK-109','Refund PAYREF-406 REFUND-406',0,60,8,'DRAFT'),
+        (109,77,'2026-12-24','BANK-109','Refund cp019d-manual-event REFUND-406',0,60,8,'DRAFT'),
         (110,77,'2026-12-24','BANK-110','Refund PAYREF-405 REFUND-405B',0,25,8,'DRAFT'),
         (111,77,'2026-12-24','BANK-111','Refund PAYREF-405 REFUND-405C',0,30,8,'DRAFT');
       INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
