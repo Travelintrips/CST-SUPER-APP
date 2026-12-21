@@ -20,7 +20,7 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     const {createRoot}=require("react-dom/client");
     const out=resolve(tmp,"ui.mjs");
     await build({entryPoints:[resolve(rootDir,"artifacts/bizportal/src/pages/accounting/customer-portal-finance-owner.tsx")],outfile:out,format:"esm",platform:"node",bundle:true,packages:"external"});
-    const {default:Owner,ownerRequest,callOwner}=await import(pathToFileURL(out).href);
+    const {default:Owner,ownerRequest,callOwner,validateLegacyReview}=await import(pathToFileURL(out).href);
     const requests=[];
     globalThis.fetch=async(url,options)=>{requests.push({url,options});return {ok:true,status:200,json:async()=>({eligible:true})}};
     const root=createRoot(dom.window.document.getElementById("root"));
@@ -38,6 +38,35 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     await React.act(async()=>{const select=document.querySelector("select");select.value="recognize-invoice";select.dispatchEvent(new dom.window.Event("change",{bubbles:true}));});
     assert.ok(document.querySelector("form").textContent.includes("ID invoice"));
     assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+    const review={scope:"customer_portal_legacy_review",companyId:1,financialReconciliationProven:false,release:"HOLD",
+      groups:[{key:"mutation:410",mutationId:410,duplicate:false,status:"HOLD_BANK_EVIDENCE",batches:[{batchId:"9001",hasItem:true,findings:["INDEPENDENT_BANK_IMPORT_UNVERIFIED","JOURNAL_PROVENANCE_UNVERIFIED"]}]},
+        {key:"mutation:411",mutationId:411,duplicate:true,status:"QUARANTINED_NOT_RECONCILED",batches:[
+          {batchId:"9002",hasItem:false,findings:["ORPHAN_BATCH","PAYMENT_MISSING","INDEPENDENT_BANK_IMPORT_UNVERIFIED"]},
+          {batchId:"9003",hasItem:false,findings:["ORPHAN_BATCH","PAYMENT_MISSING","INDEPENDENT_BANK_IMPORT_UNVERIFIED"]}]}],
+      summary:{totalBatches:3,totalGroups:2,duplicateGroups:1,orphanBatches:2,batchesWithItem:1,missingPayments:2,voidedJournals:0,unverifiedBankImport:3,reviewedQuarantines:1}};
+    globalThis.fetch=async(url,options)=>{requests.push({url,options});return {ok:true,status:200,json:async()=>review}};
+    await React.act(async()=>{const select=document.querySelector("select");select.value="legacy-settlement-triage";select.dispatchEvent(new dom.window.Event("change",{bubbles:true}));});
+    assert.equal(document.querySelector('input[type="checkbox"]'),null);
+    assert.equal(document.querySelector('button[type="submit"]').disabled,false);
+    await React.act(async()=>document.querySelector('button[type="submit"]').click());
+    assert.equal(requests.at(-1).url,"/api/accounting/governance/customer-portal/legacy-settlement-triage?company_id=1");
+    assert.equal(requests.at(-1).options.body,"{}");
+    const legacy=document.querySelector('[aria-label="Audit anomali settlement"]');
+    assert.ok(legacy.textContent.includes("HOLD — rekonsiliasi keuangan belum terbukti"));
+    assert.ok(legacy.textContent.includes("Dikarantina — belum direkonsiliasi"));
+    assert.ok(legacy.textContent.includes("Bukti impor bank independen belum terbukti"));
+    assert.equal(legacy.querySelectorAll("tbody tr").length,2);
+    assert.throws(()=>validateLegacyReview({...review,companyId:2}),/tidak terverifikasi/);
+    assert.throws(()=>validateLegacyReview({...review,financialReconciliationProven:true}),/tidak terverifikasi/);
+    assert.throws(()=>validateLegacyReview({...review,release:"PASS"}),/tidak terverifikasi/);
+    assert.throws(()=>validateLegacyReview({...review,summary:{...review.summary,orphanBatches:0}}),/tidak terverifikasi/);
+    assert.throws(()=>validateLegacyReview({...review,groups:[review.groups[0],review.groups[0]]}),/tidak terverifikasi/);
+    globalThis.fetch=async()=>({ok:true,status:200,json:async()=>({...review,release:"PASS"})});
+    await React.act(async()=>document.querySelector('button[type="submit"]').click());
+    assert.equal(document.querySelector('[aria-label="Audit anomali settlement"]'),null);
+    assert.equal(document.querySelector("fieldset").disabled,true);
+    assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+    console.log("CP024_OWNER_UI_READ_ONLY_TRIAGE_HOLD_AND_TAMPERED_RESPONSE_FAIL_CLOSED_PASS");
     await React.act(async()=>root.render(React.createElement(Owner,{companyId:2})));
     assert.equal(document.querySelector("form"),null);
     await React.act(async()=>root.unmount());
