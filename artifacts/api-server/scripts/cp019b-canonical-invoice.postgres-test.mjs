@@ -31,7 +31,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     const output=resolve(tmp,"candidate.mjs");
     await build({
       stdin:{contents:
-        "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic} from "+JSON.stringify(accounting)+";\n"+
+        "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic,lockCustomerPortalPostingPeriod} from "+JSON.stringify(accounting)+";\n"+
         "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
         "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee} from "+JSON.stringify(owner)+";\n"+
         "export {customerPortalAgingAndGl} from "+JSON.stringify(resolve(lib,"customerPortalFinanceReport.ts"))+";\n"+
@@ -57,7 +57,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,cancelCustomerPortalInvoice:cancelInvoice,correctCustomerPortalFee:correctFee,customerPortalAgingAndGl:aging,syncArFromSalesDocsAtomic:syncAr,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,lockCustomerPortalPostingPeriod:lockPeriod,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,cancelCustomerPortalInvoice:cancelInvoice,correctCustomerPortalFee:correctFee,customerPortalAgingAndGl:aging,syncArFromSalesDocsAtomic:syncAr,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -439,6 +439,36 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     console.log("CP020_APPEND_ONLY_FEE_CORRECTION_EXACT_GL_REPLAY_IMMUTABILITY_PASS");
 
     await client.query("ROLLBACK");
+    // Same real period guard on two separate PostgreSQL connections;
+    // dedicated disposable schema, no live database or system service.
+    const other=new Client({connectionString,ssl:false});
+    await other.connect();
+    let periodSchemaCreated=false;
+    try{
+      assert.equal((await client.query("select to_regnamespace('cp020_period_fixture') IS NULL as clean")).rows[0].clean,true);
+      await client.query("CREATE SCHEMA cp020_period_fixture");
+      periodSchemaCreated=true;
+      await client.query("CREATE TABLE cp020_period_fixture.financial_periods(company_id int,year int,month int,is_closed boolean,override_allowed boolean,PRIMARY KEY(company_id,year,month)); INSERT INTO cp020_period_fixture.financial_periods VALUES(1,2026,12,false,false)");
+      await client.query("SET search_path TO cp020_period_fixture");
+      await other.query("SET search_path TO cp020_period_fixture");
+      await client.query("BEGIN");
+      await lockPeriod(qc,1,new Date("2026-12-24T00:00:00Z"));
+      await other.query("BEGIN; SET LOCAL lock_timeout='150ms'");
+      await assert.rejects(other.query("UPDATE financial_periods SET is_closed=true WHERE company_id=1 AND year=2026 AND month=12"),{code:"55P03"});
+      await other.query("ROLLBACK");
+      await client.query("COMMIT");
+      assert.equal((await other.query("UPDATE financial_periods SET is_closed=true WHERE company_id=1 AND year=2026 AND month=12")).rowCount,1);
+      await client.query("BEGIN");
+      await assert.rejects(lockPeriod(qc,1,new Date("2026-12-24T00:00:00Z")),/PERIOD_CLOSED/);
+      await client.query("ROLLBACK");
+      console.log("CP020_PERIOD_CLOSE_CONCURRENCY_REAL_ROW_LOCK_PASS");
+    }finally{
+      await other.query("ROLLBACK").catch(()=>{});
+      await other.end();
+      await client.query("ROLLBACK").catch(()=>{});
+      await client.query("RESET search_path");
+      if(periodSchemaCreated)await client.query("DROP SCHEMA cp020_period_fixture CASCADE");
+    }
   }finally{
     await client.query("ROLLBACK").catch(()=>{});
     await client.end().catch(()=>{});

@@ -88,7 +88,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   const gl=await client.query(`SELECT e.id,e.source::text,e.source_event_id,e.total_debit::text,e.total_credit::text,
     coalesce(sum(l.debit),0)::text debit,coalesce(sum(l.credit),0)::text credit,
     coalesce(sum(l.debit-l.credit) FILTER(WHERE l.account_id=$3),0)::text ar,
-    count(l.id)::int lines,count(l.id) FILTER(WHERE c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR l.debit<0 OR l.credit<0 OR (l.debit>0 AND l.credit>0))::int bad
+    count(l.id)::int lines,count(l.id) FILTER(WHERE c.type='expense')::int expense_lines,count(l.id) FILTER(WHERE c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR l.debit<0 OR l.credit<0 OR (l.debit>0 AND l.credit>0))::int bad
     FROM accounting_entries e LEFT JOIN accounting_entry_lines l ON l.entry_id=e.id
     LEFT JOIN chart_of_accounts c ON c.id=l.account_id
     WHERE e.company_id=$1 AND e.source_module='customer_portal' AND e.status='posted' AND e.date<=$2::date GROUP BY e.id ORDER BY e.id`,[companyId,asOf,ar]);
@@ -96,7 +96,9 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   for(const j of gl.rows){
     const d=signed(j.debit),c=signed(j.credit),a=signed(j.ar);
     if(d!==c||d!==signed(j.total_debit)||c!==signed(j.total_credit)||j.lines<2||j.bad!==0)issues.push("INVALID_GL:"+j.id);
-    if(!mapped.has(j.id)&&!(j.source==="manual"&&/^customer_portal:fee_correction:\d+$/.test(j.source_event_id??"")&&a===0n))issues.push("UNMAPPED_GL:"+j.id);
+    const correction=/^customer_portal:fee_correction:(\d+)$/.exec(j.source_event_id??"");
+    const original=correction?gl.rows.find(x=>x.id===Number(correction[1])&&x.source==="sales_payment"&&mapped.has(x.id)):null;
+    if(!mapped.has(j.id)&&!(j.source==="manual"&&original&&a===0n&&d>0n&&j.lines===2&&j.expense_lines===2))issues.push("UNMAPPED_GL:"+j.id);
     debit+=d;credit+=c;ledgerAr+=a;
   }
   const accounts=await client.query(`SELECT c.id account_id,c.type::text,coalesce(sum(l.debit),0)::text debit,
@@ -107,7 +109,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   const pending=await client.query(`SELECT DISTINCT e.source_payment_id,e.sales_document_id FROM customer_payment_finance_events e
     LEFT JOIN customer_portal_settlement_items i ON i.payment_id=e.source_payment_id AND i.status='active'
     LEFT JOIN customer_portal_settlement_batches b ON b.id=i.settlement_id AND b.company_id=$1 AND b.status='reconciled' AND b.settlement_date<=$2::date
-    WHERE e.company_id=$1 AND e.source_project='customer_portal' AND e.event_type='payment_confirmed' AND e.paid_at::date<=$2::date AND b.id IS NULL`,[companyId,asOf]);
+    WHERE e.company_id=$1 AND e.source_project='customer_portal' AND e.event_type='payment_confirmed' AND e.paid_at::date<=$2::date AND (b.id IS NULL OR NOT EXISTS(SELECT 1 FROM accounting_entries j WHERE j.id=b.settlement_journal_id AND j.company_id=$1 AND j.source='sales_payment' AND j.source_id=e.source_payment_id AND j.source_module='customer_portal' AND j.status='posted' AND j.date<=$2::date))`,[companyId,asOf]);
   for(const p of pending.rows)issues.push("UNSETTLED_PAYMENT:"+p.source_payment_id);
   if(total!==ledgerAr||ledgerAr!==arGl||debit!==credit)issues.push("AR_GL_TOTAL_MISMATCH");
   // Current snapshot comparison is separate from historical aging and never

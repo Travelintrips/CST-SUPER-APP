@@ -32,6 +32,7 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     assert.equal(requests.length,1);
     assert.equal(requests[0].url,"/api/accounting/governance/customer-portal/capability?company_id=1");
     assert.equal(document.querySelector("fieldset").disabled,false);
+    assert.deepEqual(Array.from(document.querySelector("select").options).map(x=>x.value).slice(-3),["cancel-invoice","correct-fee","aging-gl"]);
     assert.equal(document.querySelector('button[type="submit"]').disabled,true);
     await React.act(async()=>root.render(React.createElement(Owner,{companyId:2})));
     assert.equal(document.querySelector("form"),null);
@@ -47,5 +48,14 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     const result=await callOwner("refund-reconcile",body,1,async()=>({ok:true,json:async()=>({status:"refunded",journalEntryId:71})}));
     assert.equal(result.journalEntryId,71);
     console.log("CP019D_OWNER_REACT_RENDER_CAPABILITY_AND_REQUEST_FAIL_CLOSED_PASS");
+    assert.deepEqual(ownerRequest("cancel-invoice",fields,1),{invoiceId:904,reversalDate:"2026-12-24",reason:"Fixture"});
+    assert.deepEqual(ownerRequest("correct-fee",{...fields,entryId:"71",targetAccountId:"17"},1),{entryId:71,targetAccountId:17,correctionDate:"2026-12-24",reason:"Fixture"});
+    assert.deepEqual(ownerRequest("aging-gl",fields,1),{asOf:"2026-12-24"});
+    assert.throws(()=>ownerRequest("correct-fee",{...fields,entryId:"0",targetAccountId:"17"},1));
+    await assert.rejects(callOwner("aging-gl",{},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:2,reconciled:true,rows:[],issues:[]})})),/tidak terverifikasi/);
+    assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:1,reconciled:false,rows:[],issues:["UNSETTLED_PAYMENT:1"]})}))).reconciled,false);
+    assert.equal((await callOwner("cancel-invoice",{},1,async()=>({ok:true,json:async()=>({status:"cancelled",journalEntryId:81})}))).journalEntryId,81);
+    await assert.rejects(callOwner("correct-fee",{},1,async()=>({ok:false,status:409})),/tidak dapat direkonsiliasi/);
+    console.log("CP020_OWNER_UI_CANCELLATION_CORRECTION_REPORT_CONTRACT_PASS");
   }finally{globalThis.fetch=restoreFetch;Object.assign(globalThis,saved);dom.window.close();await rm(tmp,{recursive:true,force:true});}
 });

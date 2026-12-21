@@ -379,6 +379,18 @@ async function _nextEntryNumber(
  * Core posting logic — menggunakan `client` (db global atau tx dalam transaction).
  * Jangan export langsung; gunakan `postEntry` atau `postIntercompanyPair`.
  */
+/** Shared lock on the actual CP accounting period row. A close operation's
+ * UPDATE must wait until posting commits; absent row/override cannot authorize. */
+export async function lockCustomerPortalPostingPeriod(client:AtomicPostingClient,companyId:number,date:Date){
+  if(companyId!==1||!Number.isFinite(date.valueOf()))throw Error("CP020_PERIOD_SCOPE_INVALID");
+  const year=date.getUTCFullYear(),month=date.getUTCMonth()+1;
+  const result=await client.execute(sql`SELECT is_closed,override_allowed FROM financial_periods
+    WHERE company_id=${companyId} AND year=${year} AND month=${month} FOR SHARE`);
+  const row=result.rows[0];
+  if(result.rows.length!==1||typeof row?.is_closed!=="boolean")throw Error("CP020_PERIOD_UNDEFINED");
+  if(row.is_closed)throw Error(`PERIOD_CLOSED: CP fiscal period ${year}-${String(month).padStart(2,"0")} sudah ditutup.`);
+}
+
 async function _postEntryCore(
   client: AtomicPostingClient,
   input: PostingInput,
@@ -568,26 +580,23 @@ async function _postEntryCore(
   const PERIOD_LOCK_EXEMPT_SOURCES = new Set([
     "closing_entry", "reversal", "bank_reconciliation_void",
   ]);
-  if (input.companyId && input.date && (strictAtomic || !PERIOD_LOCK_EXEMPT_SOURCES.has(source))) {
+  if(strictAtomic&&input.sourceModule==="customer_portal"){
+    await lockCustomerPortalPostingPeriod(client,requireAccountingCompanyId(input.companyId),input.date);
+  }else if (input.companyId && input.date && (strictAtomic || !PERIOD_LOCK_EXEMPT_SOURCES.has(source))) {
     try {
       const d = input.date;
-      // Strict CP posting uses the stored UTC accounting day, a defined
-      // period row and a shared lock held until the caller commits. A
-      // concurrent close must wait; override never bypasses a CP period.
-      const cpStrict=strictAtomic&&input.sourceModule==="customer_portal";
-      const year  = cpStrict ? d.getUTCFullYear() : d.getFullYear();
-      const month = cpStrict ? d.getUTCMonth() + 1 : d.getMonth() + 1;
+      const year  = d.getFullYear();
+      const month = d.getMonth() + 1;
       const { rows: periodRows } = await client.execute(sql`
         SELECT is_closed, override_allowed
         FROM financial_periods
         WHERE company_id = ${input.companyId}
           AND year  = ${year}
           AND month = ${month}
-        ${cpStrict?sql`FOR SHARE`:sql`LIMIT 1`}
+        LIMIT 1
       `);
       const period = (periodRows as Array<Record<string, unknown>>)[0];
-      if(cpStrict&&(periodRows.length!==1||typeof period?.["is_closed"]!=="boolean"))throw Error("CP020_PERIOD_UNDEFINED");
-      if (period?.["is_closed"] && (cpStrict || !period?.["override_allowed"])) {
+      if (period?.["is_closed"] && !period?.["override_allowed"]) {
         const periodStr = `${year}-${String(month).padStart(2, "0")}`;
         throw new Error(`PERIOD_CLOSED: Fiscal period ${periodStr} sudah ditutup. Gunakan reversal entry di period baru.`);
       }
