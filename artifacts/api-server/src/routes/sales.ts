@@ -558,6 +558,13 @@ router.put("/documents/:id", async (req, res) => {
   const companyId = resolveCompanyId(req);
   if (!await assertCompanyAccess(existing.companyId, companyId, req, res, { resourceType: "sales_document", resourceId: id })) return;
 
+  // CP canonical invoice history is immutable on generic routes. Owner
+  // cancellation/credit-note must keep the source event and GL atomic.
+  const cpOwner=(await db.execute(sql`SELECT 1 FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${id} AND source_module='customer_portal'
+    UNION ALL SELECT 1 FROM customer_payment_finance_events WHERE source_project='customer_portal' AND sales_document_id=${id}
+    LIMIT 1`)).rows.length>0;
+  if(cpOwner)return res.status(409).json({code:"CP020_CANONICAL_INVOICE_OWNER_ONLY",message:"Gunakan jalur Finance Owner Customer Portal."});
   const { customerId, customerName, validUntil, expectedDate, notes, lines, kind, taxRateId,
     origin, destination, transportMode, etd, eta,
     categoryKey: patchCategoryKey, templateId: patchTemplateId, templateVersion: patchTemplateVersion, templateSnapshot: patchTemplateSnapshot } = req.body ?? {};
@@ -626,6 +633,13 @@ router.delete("/documents/:id", async (req, res) => {
   if (!existing) return res.status(404).json({ message: "Document not found" });
   const companyId = resolveCompanyId(req);
   if (!await assertCompanyAccess(existing.companyId, companyId, req, res, { resourceType: "sales_document", resourceId: id })) return;
+  // CP canonical invoice history is immutable on generic routes. Owner
+  // cancellation/credit-note must keep the source event and GL atomic.
+  const cpOwner=(await db.execute(sql`SELECT 1 FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${id} AND source_module='customer_portal'
+    UNION ALL SELECT 1 FROM customer_payment_finance_events WHERE source_project='customer_portal' AND sales_document_id=${id}
+    LIMIT 1`)).rows.length>0;
+  if(cpOwner)return res.status(409).json({code:"CP020_CANONICAL_INVOICE_OWNER_ONLY",message:"Gunakan jalur Finance Owner Customer Portal."});
   const [deleted] = await db
     .delete(salesDocumentsTable)
     .where(eq(salesDocumentsTable.id, id))
@@ -651,6 +665,13 @@ router.post("/documents/:id/action", async (req, res) => {
   const companyId = resolveCompanyId(req);
   if (!await assertCompanyAccess(doc.companyId, companyId, req, res, { resourceType: "sales_document", resourceId: id })) return;
 
+  // CP canonical invoice history is immutable on generic routes. Owner
+  // cancellation/credit-note must keep the source event and GL atomic.
+  const cpOwner=(await db.execute(sql`SELECT 1 FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${id} AND source_module='customer_portal'
+    UNION ALL SELECT 1 FROM customer_payment_finance_events WHERE source_project='customer_portal' AND sales_document_id=${id}
+    LIMIT 1`)).rows.length>0;
+  if(cpOwner)return res.status(409).json({code:"CP020_CANONICAL_INVOICE_OWNER_ONLY",message:"Gunakan jalur Finance Owner Customer Portal."});
   const patch: Record<string, unknown> = { updatedAt: new Date() };
   switch (action) {
     case "send":
@@ -1157,6 +1178,13 @@ router.post("/documents/:id/return", async (req, res) => {
   // IDOR guard
   const companyIdReturn = resolveCompanyId(req);
   if (!await assertCompanyAccess(doc.companyId, companyIdReturn, req, res, { resourceType: "sales_document", resourceId: id })) return;
+  // CP canonical invoice history is immutable on generic routes. Owner
+  // cancellation/credit-note must keep the source event and GL atomic.
+  const cpOwner=(await db.execute(sql`SELECT 1 FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${id} AND source_module='customer_portal'
+    UNION ALL SELECT 1 FROM customer_payment_finance_events WHERE source_project='customer_portal' AND sales_document_id=${id}
+    LIMIT 1`)).rows.length>0;
+  if(cpOwner)return res.status(409).json({code:"CP020_CANONICAL_INVOICE_OWNER_ONLY",message:"Gunakan jalur Finance Owner Customer Portal."});
   if (doc.deliveryStatus !== "delivered") {
     return res.status(400).json({ message: "Hanya SO yang sudah terkirim yang bisa diretur" });
   }

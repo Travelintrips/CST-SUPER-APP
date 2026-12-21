@@ -33,7 +33,9 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       stdin:{contents:
         "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic} from "+JSON.stringify(accounting)+";\n"+
         "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
-        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner} from "+JSON.stringify(owner)+";\n"+
+        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee} from "+JSON.stringify(owner)+";\n"+
+        "export {customerPortalAgingAndGl} from "+JSON.stringify(resolve(lib,"customerPortalFinanceReport.ts"))+";\n"+
+        "export {syncArFromSalesDocsAtomic} from "+JSON.stringify(resolve(lib,"arApEngine.ts"))+";\n"+
         "export {accountingEntriesTable,accountingEntryLinesTable} from "+JSON.stringify(schema)+";",
         resolveDir:repo,sourcefile:"cp019b-test-entry.ts",loader:"ts"},
       bundle:true,platform:"node",format:"esm",packages:"external",outfile:output,
@@ -55,7 +57,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,cancelCustomerPortalInvoice:cancelInvoice,correctCustomerPortalFee:correctFee,customerPortalAgingAndGl:aging,syncArFromSalesDocsAtomic:syncAr,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -352,6 +354,90 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(await count("customer_portal_credit_notes"),1);
     assert.equal(await count("customer_portal_payment_refunds"),3);
     console.log("CP019D_SYNTHETIC_RLS_UNPRIVILEGED_ACCESS_DENIED_PASS");
+    // CP-020 continues the same actual isolated PostgreSQL lifecycle.
+    await client.query(`ALTER TABLE sales_documents ADD COLUMN due_date date,ADD COLUMN customer_id int,
+      ADD COLUMN invoice_number text,ADD COLUMN cancelled_at timestamptz,ADD COLUMN cancelled_by text,ADD COLUMN cancel_reason text;
+      UPDATE sales_documents SET due_date='2026-11-01' WHERE id=904;
+      INSERT INTO chart_of_accounts VALUES(17,1,'expense',true,true,false,'ACTIVE'),(18,2,'expense',true,true,false,'ACTIVE');
+      CREATE TEMP TABLE ar_subledger(id serial primary key,company_id int,invoice_id int,customer_id int,invoice_number text,
+        invoice_date date,due_date date,currency text,gross_amount numeric,outstanding_amount numeric,paid_amount numeric,status text,
+        period text,updated_at timestamptz,unique(company_id,invoice_id));
+      INSERT INTO sales_documents(id,company_id,doc_number,amount_paid,status,invoice_status,payment_status,grand_total,invoice_date,due_date)
+        VALUES(905,1,'CP020-CANCEL',0,'confirmed','invoiced','unpaid',100,'2026-12-21','2026-12-24'),
+              (906,1,'LEGACY-AR',20,'confirmed','invoiced','partial',100,'2026-12-21','2026-12-24');
+    `);
+    const cp020ddl=(await readFile(resolve(repo,"lib/db/migrations/cp020-customer-portal-ledger-DRAFT.sql"),"utf8"))
+      .replace(/public\.(?=(?:accounting_entries|accounting_entry_lines|cp020_protect_))/g,"pg_temp.");
+    await client.query(cp020ddl);
+    // Replay legacy sync twice: absolute paid snapshot, not payment increment;
+    // existing customer portal invoices must never be inserted in legacy AR.
+    assert.equal(await syncAr(qc,1,"2026-12"),2); // 905 not yet CP-tagged, 906 legacy
+    const newInvoice=await withCustomerPortalFinanceSavepoint(client,()=>post(qc,{...args,salesDocId:905,docNumber:"CP020-CANCEL"}));
+    await client.query("delete from ar_subledger where invoice_id=905"); // isolate legacy test row; no live data
+    assert.equal(await syncAr(qc,1,"2026-12"),1);
+    assert.equal(await syncAr(qc,1,"2026-12"),1);
+    assert.deepEqual((await client.query("select invoice_id,paid_amount::text,outstanding_amount::text from ar_subledger")).rows,[{invoice_id:906,paid_amount:"20",outstanding_amount:"80"}]);
+    console.log("CP020_AR_LEGACY_SYNC_ABSOLUTE_REPLAY_AND_CP_EXCLUSION_PASS");
+    const historical=await aging(client,1,"2026-12-22");
+    assert.equal(historical.rows.find(x=>x.invoiceId===904).outstanding,"60.00");
+    assert.equal(historical.rows.find(x=>x.invoiceId===904).glAr,"60.00");
+    const after=await aging(client,1,"2026-12-24");
+    assert.equal(after.rows.find(x=>x.invoiceId===904).outstanding,"70.00");
+    assert.equal(after.rows.find(x=>x.invoiceId===904).bucket,"31_60");
+    assert.equal(after.balanced,true);
+    assert.ok(after.issues.includes("UNSETTLED_PAYMENT:303"));
+    await assert.rejects(aging(client,2,"2026-12-24"),/SCOPE_OR_DATE/);
+    await assert.rejects(aging(client,1,"2026-02-30"),/SCOPE_OR_DATE/);
+    await client.query("delete from customer_payment_finance_events where source_payment_id=303");
+    const report=await aging(client,1,"2026-12-24");
+    assert.equal(report.reconciled,true,JSON.stringify(report.issues));
+    assert.equal(report.totalOutstanding,"170.00");
+    assert.equal(report.glAr,"170.00");
+    assert.equal(report.buckets["31_60"],"70.00");
+    console.log("CP020_HISTORICAL_AR_AGING_GL_EXACT_SOURCE_RECONCILIATION_PASS");
+    // A closed period cannot be overridden on the CP strict path. Missing
+    // periods fail closed. The unchanged already-posted receipt may replay.
+    await client.query("update financial_periods set is_closed=true,override_allowed=true");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,context,905,"2026-12-24","Fixture cancel")),/PERIOD_CLOSED/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>correctFee(client,context,first.journalEntryId,17,"2026-12-24","Fixture fee")),/PERIOD_CLOSED/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>post(qc,{...args,salesDocId:999,docNumber:"UNDEFINED-PERIOD",invoiceDate:"2027-01-01"})),/PERIOD_UNDEFINED/);
+    assert.equal((await client.query("select status from sales_documents where id=905")).rows[0].status,"confirmed");
+    await client.query("update financial_periods set is_closed=false,override_allowed=false");
+    console.log("CP020_STRICT_PERIOD_CLOSED_OVERRIDE_DENIED_UNDEFINED_PASS");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,{...context,internal:false},905,"2026-12-24","Fixture cancel")),/AUTHORIZATION_REQUIRED/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,context,904,"2026-12-24","Fixture cancel")),/cancellation requires/);
+    await client.query("insert into payments values(950,1,'sales',905,'pending',10)");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,context,905,"2026-12-24","Fixture cancel")),/cancellation requires/);
+    await client.query("update payments set status='failed' where id=950");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await cancelInvoice(client,context,905,"2026-12-24","Fixture cancel");
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal((await client.query("select status from sales_documents where id=905")).rows[0].status,"confirmed");
+    const cancelled=await withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,context,905,"2026-12-24","Fixture cancel"));
+    assert.equal(cancelled.status,"cancelled");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>cancelInvoice(client,context,905,"2026-12-24","Fixture cancel"))).replayed,true);
+    assert.equal((await bal([newInvoice,cancelled.journalEntryId])).every(x=>Number(x.balance)===0),true);
+    assert.equal((await aging(client,1,"2026-12-24")).rows.find(x=>x.invoiceId===905).outstanding,"0.00");
+    console.log("CP020_CANCEL_ATOMIC_OWNER_REPLAY_ROLLBACK_AR_ZERO_PASS");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>correctFee(client,context,first.journalEntryId,18,"2026-12-24","Fixture fee")),/TARGET_INVALID/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>correctFee(client,context,second.journalEntryId,17,"2026-12-24","Fixture fee")),/FEE_INVALID/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await correctFee(client,context,first.journalEntryId,17,"2026-12-24","Fixture fee");
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    const correction=await withCustomerPortalFinanceSavepoint(client,()=>correctFee(client,context,first.journalEntryId,17,"2026-12-24","Fixture fee"));
+    assert.equal(correction.status,"corrected");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>correctFee(client,context,first.journalEntryId,17,"2026-12-24","Fixture fee"))).replayed,true);
+    assert.deepEqual(await bal([correction.journalEntryId]),[{account_id:16,balance:"-1.00"},{account_id:17,balance:"1.00"}]);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update accounting_entries set status='draft' where id=$1",[first.journalEntryId])),/CANONICAL_ENTRY_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update accounting_entry_lines set debit=2 where entry_id=$1",[first.journalEntryId])),/CANONICAL_LINE_IMMUTABLE/);
+    const finalReport=await aging(client,1,"2026-12-24");
+    assert.equal(finalReport.reconciled,true,JSON.stringify(finalReport.issues));
+    assert.equal(finalReport.totalOutstanding,"70.00");assert.equal(finalReport.glAr,"70.00");
+    assert.equal(finalReport.totalDebit,finalReport.totalCredit);
+    console.log("CP020_APPEND_ONLY_FEE_CORRECTION_EXACT_GL_REPLAY_IMMUTABILITY_PASS");
+
     await client.query("ROLLBACK");
   }finally{
     await client.query("ROLLBACK").catch(()=>{});

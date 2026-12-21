@@ -103,8 +103,9 @@ export async function applyArPayment(params: {
   paidAmount: number;
   actor?: string;
 }): Promise<{ newOutstanding: number; newStatus: string }> {
+  if(!Number.isSafeInteger(params.companyId)||params.companyId<=0||!Number.isFinite(params.paidAmount)||params.paidAmount<=0||Math.round(params.paidAmount*100)/100!==params.paidAmount||!(Number.isSafeInteger(params.arId)&&Number(params.arId)>0)&&!(Number.isSafeInteger(params.invoiceId)&&Number(params.invoiceId)>0))throw Error("CP020_AR_PAYMENT_INVALID");
   const whereClause = params.arId
-    ? `id = ${params.arId}`
+    ? `company_id = ${params.companyId} AND id = ${params.arId}`
     : `company_id = ${params.companyId} AND invoice_id = ${params.invoiceId}`;
 
   const { rows } = await db.execute(sql.raw(`
@@ -113,11 +114,13 @@ export async function applyArPayment(params: {
         outstanding_amount = GREATEST(0, outstanding_amount - ${params.paidAmount}),
         status             = CASE
           WHEN (outstanding_amount - ${params.paidAmount}) <= 0 THEN 'CLOSED'
-          WHEN (outstanding_amount - ${params.paidAmount}) > 0 AND paid_amount > 0 THEN 'PARTIAL'
+          WHEN (outstanding_amount - ${params.paidAmount}) > 0 THEN 'PARTIAL'
           ELSE status
         END,
         updated_at         = NOW()
-    WHERE ${whereClause}
+    WHERE ${whereClause} AND status NOT IN ('CLOSED','CANCELLED') AND outstanding_amount >= ${params.paidAmount}
+      AND NOT EXISTS(SELECT 1 FROM accounting_entries e WHERE e.source='sales_invoice' AND e.source_id=ar_subledger.invoice_id AND e.source_module='customer_portal')
+      AND NOT EXISTS(SELECT 1 FROM customer_payment_finance_events e WHERE e.source_project='customer_portal' AND e.sales_document_id=ar_subledger.invoice_id)
     RETURNING outstanding_amount, status
   `));
 
@@ -334,52 +337,36 @@ export async function validateSubledgerGlMatch(companyId: number, period: string
 
 // ─── Sync from existing sales/purchase docs ──────────────────────────────────
 
-export async function syncArFromSalesDocs(companyId: number, period: string): Promise<number> {
-  const [year, month] = period.split("-").map(Number);
-  const { rows } = await db.execute(sql.raw(`
-    SELECT
-      sd.id              AS invoice_id,
-      sd.customer_id,
-      sd.document_number AS invoice_number,
-      sd.created_at::date AS invoice_date,
-      (sd.created_at + INTERVAL '30 days')::date AS due_date,
-      COALESCE(sd.grand_total, 0)::numeric AS gross_amount,
-      COALESCE(sd.amount_paid, 0)::numeric AS paid_amount
-    FROM sales_documents sd
-    WHERE sd.company_id = ${companyId}
-      AND sd.type IN ('invoice', 'INVOICE', 'sales_invoice')
-      AND sd.status NOT IN ('DRAFT', 'CANCELLED')
-      AND EXTRACT(YEAR  FROM sd.created_at) = ${year}
-      AND EXTRACT(MONTH FROM sd.created_at) = ${month}
-    LIMIT 500
-  `));
-
-  let synced = 0;
-  for (const row of rows as any[]) {
-    try {
-      await upsertArEntry({
-        companyId,
-        invoiceId:      Number(row.invoice_id),
-        customerId:     row.customer_id ? Number(row.customer_id) : null,
-        invoiceNumber:  row.invoice_number,
-        invoiceDate:    row.invoice_date,
-        dueDate:        row.due_date,
-        grossAmount:    Number(row.gross_amount),
-        period,
-      });
-      if (Number(row.paid_amount) > 0) {
-        await applyArPayment({
-          companyId,
-          invoiceId: Number(row.invoice_id),
-          paidAmount: Number(row.paid_amount),
-        }).catch(() => {});
-      }
-      synced++;
-    } catch {
-      // skip conflict / error per row
-    }
-  }
-  return synced;
+/** Legacy AR snapshot only. Canonical CP invoices belong to the immutable
+ * CP aging/GL report; never synthesize a parallel paid/reserved ledger.
+ * Absolute upsert, not incremental applyArPayment, makes sync replay safe. */
+export async function syncArFromSalesDocsAtomic(client:Pick<typeof db,"execute">,companyId:number,period:string):Promise<number>{
+  if(!Number.isSafeInteger(companyId)||companyId<=0||!/^\d{4}-(0[1-9]|1[0-2])$/.test(period))throw Error("CP020_AR_SYNC_SCOPE_INVALID");
+  const {rows}=await client.execute(sql`
+    INSERT INTO ar_subledger(company_id,invoice_id,customer_id,invoice_number,invoice_date,due_date,currency,
+      gross_amount,outstanding_amount,paid_amount,status,period,updated_at)
+    SELECT d.company_id,d.id,d.customer_id,coalesce(d.invoice_number,d.doc_number),d.invoice_date,d.due_date,'IDR',
+      d.grand_total,CASE WHEN d.status='cancelled' THEN 0 ELSE d.grand_total-d.amount_paid END,d.amount_paid,
+      CASE WHEN d.status='cancelled' THEN 'CANCELLED' WHEN d.amount_paid=d.grand_total THEN 'CLOSED'
+        WHEN d.due_date<CURRENT_DATE THEN 'OVERDUE' WHEN d.amount_paid>0 THEN 'PARTIAL' ELSE 'OPEN' END,
+      ${period},NOW()
+    FROM sales_documents d
+    WHERE d.company_id=${companyId} AND d.invoice_status='invoiced' AND d.status IN ('confirmed','done','cancelled')
+      AND d.invoice_date>=${period+"-01"}::date AND d.invoice_date<(${period+"-01"}::date+interval '1 month')
+      AND d.amount_paid>=0 AND d.grand_total>0 AND d.amount_paid<=d.grand_total
+      AND (d.status<>'cancelled' OR d.amount_paid=0)
+      AND NOT EXISTS(SELECT 1 FROM accounting_entries e WHERE e.source='sales_invoice' AND e.source_id=d.id AND e.source_module='customer_portal')
+      AND NOT EXISTS(SELECT 1 FROM customer_payment_finance_events e WHERE e.source_project='customer_portal' AND e.sales_document_id=d.id)
+    ON CONFLICT(company_id,invoice_id) DO UPDATE SET
+      invoice_number=EXCLUDED.invoice_number,invoice_date=EXCLUDED.invoice_date,due_date=EXCLUDED.due_date,
+      customer_id=EXCLUDED.customer_id,gross_amount=EXCLUDED.gross_amount,paid_amount=EXCLUDED.paid_amount,
+      outstanding_amount=EXCLUDED.outstanding_amount,status=EXCLUDED.status,period=EXCLUDED.period,updated_at=NOW()
+    RETURNING id
+  `);
+  return rows.length;
+}
+export async function syncArFromSalesDocs(companyId:number,period:string):Promise<number>{
+  return syncArFromSalesDocsAtomic(db,companyId,period);
 }
 
 export async function syncApFromPurchaseDocs(companyId: number, period: string): Promise<number> {

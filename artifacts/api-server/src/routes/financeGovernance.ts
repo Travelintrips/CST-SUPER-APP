@@ -7,8 +7,9 @@ import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
-import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner } from "../lib/customerPortalFinanceOwner.js";
+import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee } from "../lib/customerPortalFinanceOwner.js";
 import { sql } from "drizzle-orm";
+import { customerPortalAgingAndGl } from "../lib/customerPortalFinanceReport.js";
 import { logger } from "../lib/logger.js";
 import { requireClerkUser } from "../lib/requireAdmin.js";
 import { resolveCompanyId } from "../lib/resolveCompany.js";
@@ -118,6 +119,59 @@ router.post("/customer-portal/credit-note",requireFinanceApproveRole,async(req:R
     await client.query("ROLLBACK");
     const msg=error instanceof Error?error.message:"";
     return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019D_CREDIT_NOTE_REJECTED"});
+  }finally{client.release()}
+});
+
+// CP-020: same Owner/OTP boundary; no new permission or session mechanism.
+router.post("/customer-portal/aging-gl",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    // Owner verification uses FOR SHARE; commit no writes. All report queries
+    // see a consistent snapshot, including refunds and credit notes.
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await customerPortalAgingAndGl(client,context.companyId,req.body?.asOf);
+    await client.query("ROLLBACK");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_REPORT_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/cancel-invoice",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {invoiceId,reversalDate,reason}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await cancelCustomerPortalInvoice(client,context,invoiceId,reversalDate,reason);
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_CANCEL_REJECTED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/correct-fee",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {entryId,targetAccountId,correctionDate,reason}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await correctCustomerPortalFee(client,context,entryId,targetAccountId,correctionDate,reason);
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_CORRECTION_REJECTED"});
   }finally{client.release()}
 });
 

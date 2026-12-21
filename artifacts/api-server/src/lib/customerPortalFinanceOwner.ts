@@ -4,7 +4,7 @@ import { resolveFinanceProjectConfigWithClient } from "./financeProjectConfigRes
 import { getCustomerPortalFinanceMode } from "./financeBoundary.js";
 import { approveCustomerPortalSettlementEvidence,settleCustomerPortalPayment,type CustomerPortalSettlementInput } from "./customerPortalSettlementAdapter.js";
 import { processCustomerPortalFinance } from "./customerPortalFinanceConsumer.js";
-import { postCustomerPortalRefundAtomic,postCustomerPortalCreditNoteAtomic,type AtomicPostingClient } from "./accounting.js";
+import { postCustomerPortalRefundAtomic,postCustomerPortalCreditNoteAtomic,postCustomerPortalInvoiceReversalAtomic,postCustomerPortalFeeCorrectionAtomic,type AtomicPostingClient } from "./accounting.js";
 import { loadCustomerPortalNetTotals } from "./customerPortalNetTotals.js";
 import { reconcileCustomerPortalAr,validateCustomerPortalAr,customerPortalCents,customerPortalDecimal,customerPortalArStatus } from "./customerPortalArContract.js";
 
@@ -226,4 +226,37 @@ export async function issueCustomerPortalCreditNote(client:Client,c:OwnerContext
   await client.query("UPDATE sales_documents SET payment_status=$2::sales_payment_status,updated_at=NOW() WHERE id=$1 AND company_id=1",[invoiceId,status]);
   validateCustomerPortalAr({...doc,payment_status:status},await loadCustomerPortalNetTotals(client,invoiceId,1));
   return {status:"credited",replayed:false,journalEntryId:j.journalEntryId,creditAmount:amount};
+}
+
+/** Cancel only a canonical, unpaid invoice. The source document and reversal
+ * commit together; no generic cancellation or OTP bypass. */
+export async function cancelCustomerPortalInvoice(client:Client,c:OwnerContext,invoiceId:number,reversalDate:string,reason:string){
+  await verifyCustomerPortalOwner(client,c);
+  if(!int(invoiceId)||typeof reason!=="string"||!reason.trim()||reason.length>300||
+    typeof reversalDate!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(reversalDate))invalid("cancellation identity invalid");
+  const docs=await client.query("SELECT * FROM sales_documents WHERE id=$1 FOR UPDATE",[invoiceId]);
+  const d=docs.rows[0];
+  if(docs.rows.length!==1||d.company_id!==1||d.invoice_status!=="invoiced"||
+    !["confirmed","done","completed","cancelled"].includes(d.status)||Number(d.amount_paid)!==0)invalid("cancellation invoice invalid");
+  const totals=await loadCustomerPortalNetTotals(client,invoiceId,1);
+  const ar=validateCustomerPortalAr(d,totals);
+  if(ar.paid!==0n||ar.reserved!==0n||ar.credit!==0n)invalid("cancellation requires unpaid invoice without credit or reservation");
+  const prior=d.status==="cancelled";
+  if(prior){
+    if(d.cancelled_by!==c.userId||d.cancel_reason!==reason.trim())invalid("cancellation replay conflict");
+  }else{
+    await client.query("UPDATE sales_documents SET status='cancelled',cancelled_at=NOW(),cancelled_by=$2,cancel_reason=$3,updated_at=NOW() WHERE id=$1 AND company_id=1",[invoiceId,c.userId,reason.trim()]);
+  }
+  const journalEntryId=await postCustomerPortalInvoiceReversalAtomic(drizzle(client) as unknown as AtomicPostingClient,
+    {companyId:1,salesDocId:invoiceId,docNumber:d.doc_number,reversalDate,actor:c.userId,reason:reason.trim()});
+  return {status:"cancelled",journalEntryId,replayed:prior};
+}
+
+export async function correctCustomerPortalFee(client:Client,c:OwnerContext,entryId:number,targetAccountId:number,correctionDate:string,reason:string){
+  await verifyCustomerPortalOwner(client,c);
+  if(!int(entryId)||!int(targetAccountId)||typeof reason!=="string"||!reason.trim()||reason.length>300||
+    typeof correctionDate!=="string")invalid("correction identity invalid");
+  const result=await postCustomerPortalFeeCorrectionAtomic(drizzle(client) as unknown as AtomicPostingClient,
+    {companyId:1,entryId,targetAccountId,date:correctionDate,actor:c.userId,reason:reason.trim()});
+  return {status:"corrected",...result};
 }

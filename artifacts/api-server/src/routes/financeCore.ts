@@ -128,34 +128,28 @@ router.get("/gl/bridge", requireAdminMiddleware, async (req, res) => {
 });
 
 router.get("/gl/trial-balance", requireAdminMiddleware, async (req, res) => {
-  const companyId = resolveCompanyId(req);
+  const companyId = requireCompanyId(req,res);
   const period = String(req.query.period ?? currentPeriod());
+  if(!Number.isSafeInteger(companyId)||!companyId||!/^\d{4}-(0[1-9]|1[0-2])$/.test(period))return res.status(400).json({error:"Company dan periode wajib valid"});
   try {
-    const { rows } = await db.execute(sql.raw(`
-      SELECT
-        coa.code,
-        coa.name,
-        coa.type,
-        COALESCE(SUM(ael.debit_amount), 0)::numeric  AS total_debit,
-        COALESCE(SUM(ael.credit_amount), 0)::numeric AS total_credit,
-        COALESCE(SUM(ael.debit_amount - ael.credit_amount), 0)::numeric AS balance
-      FROM accounting_entry_lines ael
-      JOIN accounting_entries ae ON ae.id = ael.entry_id
-      JOIN chart_of_accounts coa ON coa.id = ael.coa_id
-      WHERE ae.company_id = ${companyId}
-        AND TO_CHAR(ae.date, 'YYYY-MM') = '${period.replace(/'/g, "")}'
-        AND ae.status = 'posted'
-      GROUP BY coa.code, coa.name, coa.type
-      ORDER BY coa.code
-    `));
-    const totalDebit  = (rows as any[]).reduce((s, r) => s + Number(r.total_debit), 0);
-    const totalCredit = (rows as any[]).reduce((s, r) => s + Number(r.total_credit), 0);
-    return res.json({
-      period,
-      companyId,
-      accounts: rows,
-      totals: { totalDebit, totalCredit, balanced: Math.abs(totalDebit - totalCredit) < 1 },
-    });
+    const { rows } = await db.execute(sql`
+      SELECT coa.code,coa.name,coa.type,
+        coalesce(sum(l.debit),0)::numeric total_debit,
+        coalesce(sum(l.credit),0)::numeric total_credit,
+        coalesce(sum(l.debit-l.credit),0)::numeric balance,
+        count(*) FILTER(WHERE coa.id IS NULL OR coa.company_id IS DISTINCT FROM ${companyId})::int invalid_lines
+      FROM accounting_entry_lines l JOIN accounting_entries e ON e.id=l.entry_id
+      LEFT JOIN chart_of_accounts coa ON coa.id=l.account_id
+      WHERE e.company_id=${companyId} AND e.status='posted'
+        AND e.date>=${period+"-01"}::date AND e.date<(${period+"-01"}::date+interval '1 month')
+      GROUP BY coa.id,coa.code,coa.name,coa.type ORDER BY coa.code
+    `);
+    // Numeric(14,2) exact cents; never allow a one-rupiah imbalance.
+    const cents=(v:unknown)=>{const m=/^(-?)(\d+)(?:\.(\d{1,2})0*)?$/.exec(String(v));if(!m)throw Error("INVALID_GL_AMOUNT");return (m[1]? -1n:1n)*(BigInt(m[2])*100n+BigInt((m[3]??"").padEnd(2,"0")))};
+    let debit=0n,credit=0n,invalid=0;
+    for(const row of rows as any[]){debit+=cents(row.total_debit);credit+=cents(row.total_credit);invalid+=Number(row.invalid_lines);}
+    return res.json({period,companyId,accounts:rows.filter((r:any)=>r.invalid_lines===0),totals:{
+      totalDebit:Number(debit)/100,totalCredit:Number(credit)/100,balanced:debit===credit&&invalid===0,invalidLines:invalid}});
   } catch (err: any) {
     logger.error({ err }, "GET /gl/trial-balance failed");
     return res.status(500).json({ error: "Gagal membuat trial balance" });
@@ -581,6 +575,7 @@ router.get("/journals/reversible", requireAdminMiddleware, async (req, res) => {
       WHERE ae.company_id = ${companyId}
         AND ae.status = 'posted'
         AND ae.source != 'reversal'
+        AND ae.source_module IS DISTINCT FROM 'customer_portal'
         ${periodFilter}
       GROUP BY ae.id, ae.entry_number, ae.date, ae.description,
                ae.source, ae.total_debit, ae.total_credit, ae.is_locked
@@ -601,6 +596,9 @@ router.post("/journals/:entryId/reverse", requireAdminMiddleware, async (req, re
   const { reason } = req.body as { reason?: string };
   if (isNaN(entryId)) return res.status(400).json({ error: "entryId tidak valid" });
   try {
+    const cp=await db.execute(sql`SELECT id FROM accounting_entries WHERE id=${entryId} AND company_id=${companyId} AND source_module='customer_portal'`);
+    if(cp.rows.length)return res.status(409).json({code:"CP020_CANONICAL_JOURNAL_OWNER_ONLY",error:"Gunakan jalur Finance Owner Customer Portal."});
+
     const { rows: orig } = await db.execute(sql.raw(`
       SELECT ae.*, json_agg(
         json_build_object(
