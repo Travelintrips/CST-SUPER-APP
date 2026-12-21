@@ -230,7 +230,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         tax_rule_id int,tax_rate numeric,tax_direction text,bank_account_id int,bank_account_number text,bank_name text,
         currency_code text,settlement_delay_business_days int,mdr_rate numeric,fixed_provider_fee numeric,fee_tax_rate numeric,fee_tax_inclusive boolean,
         receiving_bank_coa_id int,revenue_coa_id int,tax_output_coa_id int,mdr_expense_coa_id int
-      ) LANGUAGE sql AS $ SELECT 4,1,2,3,'fixture',44,.1,'output',8,'fixture','fixture','IDR',1,.025,0::numeric,0::numeric,false,15,12,13,16 WHERE $1=1 AND $2='qris' AND $3='fixture' $;
+      ) LANGUAGE sql AS $fixture$ SELECT 4,1,2,3,'fixture',44,.1,'output',8,'fixture','fixture','IDR',1,.025,0::numeric,0::numeric,false,15,12,13,16 WHERE $1=1 AND $2='qris' AND $3='fixture' $fixture$;
       INSERT INTO sales_documents(id,company_id,doc_number,amount_paid,status,payment_status) VALUES(904,1,'CP019C-OWNER',100,'confirmed','paid');
       INSERT INTO payments VALUES(405,1,'sales',904,'paid',40),(406,1,'sales',904,'paid',60);
       INSERT INTO customer_payment_finance_events(source_payment_id,company_id,source_project,event_type,payment_provider,provider_reference,amount,currency,sales_document_id,correlation_id)
