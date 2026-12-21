@@ -111,16 +111,21 @@ export async function confirmCustomerPortalPayment(
         if(prior.rows.length) throw Error("CUSTOMER_PORTAL_PAYMENT_ALREADY_REFUNDED");
       }
       const result = await tx.execute(sql`
-        SELECT coalesce(sum(p.amount) FILTER (WHERE p.status='paid'),0) ${installed?sql`-coalesce(sum(r.amount),0)`:sql``} AS paid,
+        SELECT coalesce(sum(p.amount) FILTER (WHERE p.status='paid'),0) ${installed?sql`-coalesce(sum(r.refunded),0)`:sql``} AS paid,
                coalesce(sum(p.amount) FILTER (WHERE p.status='pending'),0) AS reserved,
                count(*) FILTER (WHERE (p.status IN ('paid','pending') AND
                  (p.amount IS NULL OR p.amount <= 0 OR p.amount <> trunc(p.amount,2)
                    OR p.company_id IS DISTINCT FROM ${input.companyId}))
-                   ${installed?sql`OR (r.payment_id IS NOT NULL AND (r.company_id IS DISTINCT FROM ${input.companyId} OR r.sales_document_id IS DISTINCT FROM ${invoice.id} OR p.status<>'paid' OR r.amount<>p.amount OR r.journal_entry_id IS NULL))`:sql``}) AS invalid_amounts
-          FROM payments p ${installed?sql`LEFT JOIN customer_portal_payment_refunds r ON r.payment_id=p.id`:sql``}
+                   ${installed?sql`OR (r.refunded>0 AND (r.bad>0 OR p.status<>'paid' OR r.refunded>p.amount))`:sql``}) AS invalid_amounts
+          FROM payments p ${installed?sql`LEFT JOIN LATERAL (SELECT coalesce(sum(x.amount),0) refunded,count(*) FILTER (WHERE x.company_id IS DISTINCT FROM ${input.companyId} OR x.sales_document_id IS DISTINCT FROM ${invoice.id} OR x.amount<=0 OR x.journal_entry_id IS NULL) bad FROM customer_portal_payment_refunds x WHERE x.payment_id=p.id) r ON true`:sql``}
           WHERE p.ref_kind='sales' AND p.ref_id=${invoice.id}
       `);
-      nextAr = reconcileCustomerPortalAr(invoice, (result.rows as any[])[0], payment.amount, firstPaidTransition);
+      const totals=(result.rows as any[])[0];
+      if((await tx.execute(sql`SELECT to_regclass('customer_portal_credit_notes') IS NOT NULL AS installed`)).rows[0]?.installed===true){
+        const c=(await tx.execute(sql`SELECT coalesce(sum(amount),0) credit_notes,count(*) FILTER(WHERE company_id IS DISTINCT FROM ${input.companyId} OR amount<=0 OR journal_entry_id IS NULL) bad FROM customer_portal_credit_notes WHERE sales_document_id=${invoice.id}`)).rows[0] as any;
+        totals.credit_notes=c.credit_notes;totals.invalid_amounts=String(Number(totals.invalid_amounts)+Number(c.bad));
+      }
+      nextAr = reconcileCustomerPortalAr(invoice, totals, payment.amount, firstPaidTransition);
     }
     if (firstPaidTransition) {
       await tx.execute(sql`

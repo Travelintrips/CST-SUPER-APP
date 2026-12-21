@@ -4,9 +4,9 @@ import { resolveFinanceProjectConfigWithClient } from "./financeProjectConfigRes
 import { getCustomerPortalFinanceMode } from "./financeBoundary.js";
 import { approveCustomerPortalSettlementEvidence,settleCustomerPortalPayment,type CustomerPortalSettlementInput } from "./customerPortalSettlementAdapter.js";
 import { processCustomerPortalFinance } from "./customerPortalFinanceConsumer.js";
-import { postCustomerPortalRefundAtomic,type AtomicPostingClient } from "./accounting.js";
+import { postCustomerPortalRefundAtomic,postCustomerPortalCreditNoteAtomic,type AtomicPostingClient } from "./accounting.js";
 import { loadCustomerPortalNetTotals } from "./customerPortalNetTotals.js";
-import { reconcileCustomerPortalAr } from "./customerPortalArContract.js";
+import { reconcileCustomerPortalAr,validateCustomerPortalAr,customerPortalCents,customerPortalDecimal,customerPortalArStatus } from "./customerPortalArContract.js";
 
 type Client=pg.PoolClient;
 type OwnerContext={userId:string;sessionId:string;internal:boolean;companyId:number;origin:string};
@@ -22,7 +22,7 @@ export function customerPortalOwnerActionsEnabled(){
 /** Uses existing internal session, not a new login/OTP mechanism. Rejects
  * cached/non-persisted sessions, body-supplied actor, non-owner admin and
  * unrestricted-company fallback. This feature is absent by default. */
-async function requireOwner(client:Client,c:OwnerContext){
+export async function verifyCustomerPortalOwner(client:Client,c:OwnerContext){
   if(!customerPortalOwnerActionsEnabled()||!c.internal||c.companyId!==1||
      c.userId!==process.env.CUSTOMER_PORTAL_FINANCE_OWNER_USER_ID||
      c.origin!==process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ORIGIN||!c.sessionId||!c.userId)deny();
@@ -72,7 +72,7 @@ async function lockInput(client:Client,paymentId:number){
 /** Approve exact bank evidence then invoke real single-event consumer in the
  * same caller transaction. No scheduler, worker, provider, or payment API. */
 export async function approveAndReconcileCustomerPortal(client:Client,c:OwnerContext,paymentId:number,mutationId:number){
-  await requireOwner(client,c);
+  await verifyCustomerPortalOwner(client,c);
   if(!int(mutationId))invalid("mutation id invalid");
   const {input,processing}=await lockInput(client,paymentId);
   if(processing.status==="posted"){
@@ -99,13 +99,16 @@ export async function approveAndReconcileCustomerPortal(client:Client,c:OwnerCon
   return {status:"posted",replayed:false,journalEntryId:settled.rows[0].settlement_journal_id};
 }
 
-/** Record an externally executed full refund only after exact independent bank
+/** Record an externally executed full or partial refund only after exact independent bank
  * debit evidence. This never dispatches money, changes original paid status,
  * credits revenue/PPN, or cancels the invoice. */
-export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext,paymentId:number,mutationId:number,refundReference:string){
-  await requireOwner(client,c);
+export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext,paymentId:number,mutationId:number,refundReference:string,requestedAmount?:unknown){
+  await verifyCustomerPortalOwner(client,c);
   if(!int(mutationId)||!token(refundReference))invalid("refund identity invalid");
   const {input,doc,processing}=await lockInput(client,paymentId);
+  const amountCents=customerPortalCents(requestedAmount??input.grossAmount,true);
+  if(amountCents>customerPortalCents(input.grossAmount,true))invalid("refund exceeds original receipt");
+  const amount=Number(customerPortalDecimal(amountCents));
   if(processing.status!=="posted"||refundReference===input.providerReference)invalid("original settlement required");
   const b=await client.query(`SELECT b.*,i.gross_amount AS item_gross,i.status AS item_status,
       ae.status AS journal_status,ae.source_module,ae.source_event_id
@@ -130,19 +133,19 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
   if(mres.rows.length!==1||!m||m.source!=="bank_import"||m.company_id!==1||m.batch_company!==1||
     m.bank_account_id!==input.config.bankAccountId||m.original_account!==input.config.bankAccountId||
     m.direction!=="OUT"||m.original_credit==null||m.original_debit==null||Number(m.credit_amount)!==0||Number(m.original_credit)!==0||
-    Number(m.debit_amount)!==input.grossAmount||Number(m.original_debit)!==input.grossAmount||Number(m.amount)!==input.grossAmount||
+    Number(m.debit_amount)!==amount||Number(m.original_debit)!==amount||Number(m.amount)!==amount||
     !m.original_key||m.original_key!==m.mutation_key||!m.bank_date||m.bank_date!==m.original_date||m.bank_date<receiptDate||
     ["REJECTED","DUPLICATE"].includes(m.original_status)||!tokens.includes(input.providerReference!)||!tokens.includes(refundReference))
     invalid("independent outgoing bank evidence mismatch");
   const prior=await client.query(`SELECT * FROM customer_portal_payment_refunds
-    WHERE payment_id=$1 OR bank_mutation_id=$2 OR refund_reference=$3 FOR UPDATE`,[paymentId,mutationId,refundReference]);
+    WHERE bank_mutation_id=$1 OR refund_reference=$2 FOR UPDATE`,[mutationId,refundReference]);
   const r=prior.rows[0];
   const args={companyId:1,paymentId,mutationId,bankAccountId:input.config.bankAccountId,
-    bankCoaId:input.config.accountIds.RECEIVING_BANK??0,amount:input.grossAmount,bankDate:m.bank_date,
+    bankCoaId:input.config.accountIds.RECEIVING_BANK??0,amount,bankDate:m.bank_date,
     actor:c.userId,refundReference,providerCode:input.providerCode};
   if(r){
     if(prior.rows.length!==1||r.payment_id!==paymentId||r.bank_mutation_id!==mutationId||r.refund_reference!==refundReference||
-      r.company_id!==1||r.sales_document_id!==doc.id||Number(r.amount)!==input.grossAmount||
+      r.company_id!==1||r.sales_document_id!==doc.id||Number(r.amount)!==amount||
       r.owner_id!==c.userId||m.journal_entry_id!==r.journal_entry_id||m.original_journal!==r.journal_entry_id||
       m.linked_transaction_type!=="customer_portal_refund"||m.linked_transaction_id!==paymentId||
       m.original_linked_type!=="customer_portal_refund"||m.original_linked_id!==paymentId||
@@ -155,7 +158,7 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
     if(proof.rows.length!==1||audit.rows.length!==1)invalid("refund approval audit mismatch");
     const jid=await postCustomerPortalRefundAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
     if(jid!==r.journal_entry_id)invalid("refund journal replay conflict");
-    return {status:"refunded",replayed:true,journalEntryId:jid};
+    return {status:"refunded",replayed:true,journalEntryId:jid,refundAmount:amount};
   }
   if(m.journal_entry_id!=null||m.original_journal!=null||m.accounting_posted===true||m.linked_transaction_id!=null||
     m.original_linked_id!=null||m.approved_at||m.approved_by||!["unmatched","matched","auto_matched"].includes(m.status))
@@ -164,18 +167,21 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
     AND status IN ('candidate','matched','approved') FOR UPDATE`,[mutationId]);
   if(matches.rows.length)invalid("outgoing bank mutation already matched");
   const totals=await loadCustomerPortalNetTotals(client,doc.id,1);
-  reconcileCustomerPortalAr(doc,totals,input.grossAmount,false);
+  reconcileCustomerPortalAr(doc,totals,amount,false);
+  // Invoice first/payment second lock serializes all independent debit refunds.
+  const priorTotal=(await client.query("SELECT coalesce(sum(amount),0) refunded FROM customer_portal_payment_refunds WHERE payment_id=$1",[paymentId])).rows[0];
+  if(customerPortalCents(priorTotal.refunded)+amountCents>customerPortalCents(input.grossAmount,true))invalid("cumulative refund exceeds settled receipt");
   if(Number(totals.reserved)!==0)invalid("pending reservations require review");
   const journalEntryId=await postCustomerPortalRefundAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
   await client.query(`INSERT INTO customer_portal_payment_refunds(payment_id,company_id,sales_document_id,bank_mutation_id,
     refund_reference,amount,journal_entry_id,owner_id,bank_date) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8)`,
-    [paymentId,doc.id,mutationId,refundReference,input.grossAmount,journalEntryId,c.userId,m.bank_date]);
+    [paymentId,doc.id,mutationId,refundReference,amount,journalEntryId,c.userId,m.bank_date]);
   const updated=await client.query(`UPDATE sales_documents SET amount_paid=amount_paid-$2,
     payment_status=(CASE WHEN amount_paid-$2=0 THEN 'unpaid' ELSE 'partial' END)::sales_payment_status,updated_at=NOW()
-    WHERE id=$1 AND company_id=1 AND amount_paid>=$2 RETURNING amount_paid,payment_status`,[doc.id,input.grossAmount]);
+    WHERE id=$1 AND company_id=1 AND amount_paid>=$2 RETURNING amount_paid,payment_status`,[doc.id,amount]);
   if(updated.rows.length!==1)invalid("AR refund update failed");
   const net=await loadCustomerPortalNetTotals(client,doc.id,1);
-  if(Number(net.invalid_amounts)!==0||Number(net.paid)!==Number(updated.rows[0].amount_paid))invalid("refund AR mismatch");
+  validateCustomerPortalAr({...doc,amount_paid:updated.rows[0].amount_paid,payment_status:updated.rows[0].payment_status},net);
   await client.query(`INSERT INTO bank_reconciliation_matches(mutation_id,candidate_type,candidate_source,candidate_id,status,amount_match,order_id_match,match_reason)
     VALUES($1,'customer_portal_refund','public.payments',$2,'approved',true,true,'Owner-approved independent refund debit')`,[mutationId,paymentId]);
   await client.query(`UPDATE bank_mutations SET status='approved',accounting_posted=true,journal_entry_id=$2,approved_by=$4,approved_at=NOW(),
@@ -186,5 +192,38 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
   await client.query(`INSERT INTO bank_reconciliation_audit(mutation_id,action,actor,meta)
     VALUES($1,'CUSTOMER_PORTAL_REFUND_RECONCILED',$2,jsonb_build_object('payment_id',$3::int,'journal_id',$4::int,'refund_reference',$5::text))`,
     [mutationId,c.userId,paymentId,journalEntryId,refundReference]);
-  return {status:"refunded",replayed:false,journalEntryId};
+  return {status:"refunded",replayed:false,journalEntryId,refundAmount:amount};
+}
+
+/** Credit note is a non-cash reduction of outstanding AR; one note per
+ * invoice in this draft. Invoice and original receipt remain immutable.
+ * No provider payment, external tax document, or cancellation is issued. */
+export async function issueCustomerPortalCreditNote(client:Client,c:OwnerContext,invoiceId:number,reference:string,requestedAmount:unknown,creditDate:string,reason:string){
+  await verifyCustomerPortalOwner(client,c);
+  if(!int(invoiceId)||!token(reference)||typeof reason!=="string"||!reason.trim()||reason.length>300||typeof creditDate!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(creditDate))
+    invalid("credit note identity invalid");
+  const amountCents=customerPortalCents(requestedAmount,true),amount=Number(customerPortalDecimal(amountCents));
+  const docs=await client.query("SELECT * FROM sales_documents WHERE id=$1 FOR UPDATE",[invoiceId]);
+  const doc=docs.rows[0];
+  if(docs.rows.length!==1||doc.company_id!==1||doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status))invalid("credit note invoice invalid");
+  const totals=await loadCustomerPortalNetTotals(client,invoiceId,1);
+  const ar=validateCustomerPortalAr(doc,totals);
+  const prior=await client.query("SELECT *,credit_date::text AS note_date FROM customer_portal_credit_notes WHERE sales_document_id=$1 OR credit_reference=$2 FOR UPDATE",[invoiceId,reference]);
+  const p=prior.rows[0];
+  const args={companyId:1,invoiceId,docNumber:doc.doc_number,reference,amount,date:creditDate,actor:c.userId,reason:reason.trim()};
+  if(p){
+    if(prior.rows.length!==1||p.company_id!==1||p.sales_document_id!==invoiceId||p.credit_reference!==reference||
+      Number(p.amount)!==amount||p.owner_id!==c.userId||p.note_date!==creditDate||p.reason!==reason.trim())invalid("credit note replay conflict");
+    const j=await postCustomerPortalCreditNoteAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
+    if(j.journalEntryId!==p.journal_entry_id||j.net!==Number(p.net_amount)||j.tax!==Number(p.tax_amount))invalid("credit note journal conflict");
+    return {status:"credited",replayed:true,journalEntryId:j.journalEntryId,creditAmount:amount};
+  }
+  if(ar.reserved!==0n||amountCents>ar.total-ar.paid||ar.credit!==0n)invalid("credit note exceeds outstanding AR or pending reservations");
+  const j=await postCustomerPortalCreditNoteAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
+  await client.query(`INSERT INTO customer_portal_credit_notes(sales_document_id,company_id,credit_reference,amount,net_amount,tax_amount,journal_entry_id,owner_id,credit_date,reason)
+    VALUES($1,1,$2,$3,$4,$5,$6,$7,$8,$9)`,[invoiceId,reference,amount,j.net,j.tax,j.journalEntryId,c.userId,creditDate,reason.trim()]);
+  const status=customerPortalArStatus(ar.paid,ar.total-amountCents);
+  await client.query("UPDATE sales_documents SET payment_status=$2::sales_payment_status,updated_at=NOW() WHERE id=$1 AND company_id=1",[invoiceId,status]);
+  validateCustomerPortalAr({...doc,payment_status:status},await loadCustomerPortalNetTotals(client,invoiceId,1));
+  return {status:"credited",replayed:false,journalEntryId:j.journalEntryId,creditAmount:amount};
 }

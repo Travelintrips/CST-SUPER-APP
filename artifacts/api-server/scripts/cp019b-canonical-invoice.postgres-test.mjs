@@ -33,7 +33,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       stdin:{contents:
         "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic} from "+JSON.stringify(accounting)+";\n"+
         "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
-        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled} from "+JSON.stringify(owner)+";\n"+
+        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner} from "+JSON.stringify(owner)+";\n"+
         "export {accountingEntriesTable,accountingEntryLinesTable} from "+JSON.stringify(schema)+";",
         resolveDir:repo,sourcefile:"cp019b-test-entry.ts",loader:"ts"},
       bundle:true,platform:"node",format:"esm",packages:"external",outfile:output,
@@ -55,7 +55,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -237,20 +237,24 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
         (105,77,'2026-12-22','BANK-105','Settlement PAYREF-405',39,0,8,'DRAFT'),
         (106,77,'2026-12-23','BANK-106','Settlement PAYREF-406',58.5,0,8,'DRAFT'),
-        (107,77,'2026-12-24','BANK-107','Refund PAYREF-405 REFUND-405',0,40,8,'DRAFT'),
+        (107,77,'2026-12-24','BANK-107','Refund PAYREF-405 REFUND-405',0,15,8,'DRAFT'),
         (108,77,'2026-12-24','BANK-108','Refund PAYREF-406 WRONG-REF',0,60,8,'DRAFT'),
-        (109,77,'2026-12-24','BANK-109','Refund PAYREF-406 REFUND-406',0,60,8,'DRAFT');
+        (109,77,'2026-12-24','BANK-109','Refund PAYREF-406 REFUND-406',0,60,8,'DRAFT'),
+        (110,77,'2026-12-24','BANK-110','Refund PAYREF-405 REFUND-405B',0,25,8,'DRAFT'),
+        (111,77,'2026-12-24','BANK-111','Refund PAYREF-405 REFUND-405C',0,30,8,'DRAFT');
       INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
         (205,1,8,'2026-12-22',39,0,39,'IN','BANK-105','bank_import',77,105,'unmatched'),
         (206,1,8,'2026-12-23',58.5,0,58.5,'IN','BANK-106','bank_import',77,106,'unmatched'),
-        (207,1,8,'2026-12-24',0,40,40,'OUT','BANK-107','bank_import',77,107,'unmatched'),
+        (207,1,8,'2026-12-24',0,15,15,'OUT','BANK-107','bank_import',77,107,'unmatched'),
         (208,1,8,'2026-12-24',0,60,60,'OUT','BANK-108','bank_import',77,108,'unmatched'),
-        (209,1,8,'2026-12-24',0,60,60,'OUT','BANK-109','bank_import',77,109,'unmatched');
+        (209,1,8,'2026-12-24',0,60,60,'OUT','BANK-109','bank_import',77,109,'unmatched'),
+        (210,1,8,'2026-12-24',0,25,25,'OUT','BANK-110','bank_import',77,110,'unmatched'),
+        (211,1,8,'2026-12-24',0,30,30,'OUT','BANK-111','bank_import',77,111,'unmatched');
     `);
     // Execute the actual draft DDL in fixture temp schema only. Keep the
     // canonical candidate-source string literal unchanged.
     const ddl=(await readFile(resolve(repo,"lib/db/migrations/cp019c-customer-portal-refunds-DRAFT.sql"),"utf8"))
-      .replace(/public\.(?=(?:customer_portal_payment_refunds|payments|sales_documents|bank_mutations|accounting_entries|bank_mutation_imports|bank_reconciliation_matches|cp019c_protect_))/g,"pg_temp.")
+      .replace(/public\.(?=(?:customer_portal_payment_refunds|customer_portal_credit_notes|payments|sales_documents|bank_mutations|accounting_entries|bank_mutation_imports|bank_reconciliation_matches|cp019c_protect_))/g,"pg_temp.")
       .replaceAll("'pg_temp.payments'","'public.payments'");
     await client.query(ddl);
     const context={userId:"owner-fixture",sessionId:"owner-session",internal:true,companyId:1,origin:"https://fixture.invalid"};
@@ -289,27 +293,62 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     console.log("CP019C_OWNER_AUTH_REAL_CONSUMER_DP_FINAL_PASS");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,406,208,"REFUND-406")),/independent outgoing/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
-      await ownerRefund(client,context,405,207,"REFUND-405");
+      await ownerRefund(client,context,405,207,"REFUND-405","15.00");
       await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
     }));
     assert.equal(await count("customer_portal_payment_refunds"),0);
     assert.equal((await client.query("select amount_paid::text a from sales_documents where id=904")).rows[0].a,"100");
-    const r1=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"));
+    const r1=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405","15.00"));
     assert.equal(r1.status,"refunded");
-    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"))).replayed,true);
+    assert.equal((await client.query("select amount_paid::text a from sales_documents where id=904")).rows[0].a,"85");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405","15.00"))).replayed,true);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/already refunded/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,211,"REFUND-405C","30.00")),/cumulative refund/);
+    const r1b=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,210,"REFUND-405B","25.00"));
+    assert.equal((await client.query("select amount_paid::text a from sales_documents where id=904")).rows[0].a,"60");
     const r2=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,406,209,"REFUND-406"));
     assert.deepEqual((await client.query("select amount_paid::text a,payment_status::text s from sales_documents where id=904")).rows[0],{a:"0",s:"unpaid"});
     assert.equal((await client.query("select count(*)::int n from payments where id in(405,406) and status='paid'")).rows[0].n,2);
-    assert.equal(await count("customer_portal_payment_refunds"),2);
-    assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r2.journalEntryId]),[
+    assert.equal(await count("customer_portal_payment_refunds"),3);
+    assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r1b.journalEntryId,r2.journalEntryId]),[
       {account_id:11,balance:"100.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
     ]);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutations set status='void' where id=207")),/CANONICAL_BANK_LINK_IMMUTABLE/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutation_imports set journal_entry_id=null where id=107")),/CANONICAL_IMPORT_IMMUTABLE/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from bank_reconciliation_matches where mutation_id=205")),/CANONICAL_APPROVAL_IMMUTABLE/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from customer_portal_payment_refunds where payment_id=405")),/REFUND_IMMUTABLE/);
-    console.log("CP019C_FULL_REFUND_AR_GL_EVIDENCE_REPLAY_ROLLBACK_IMMUTABILITY_PASS");
+    console.log("CP019D_PARTIAL_REFUND_AR_GL_EVIDENCE_REPLAY_ROLLBACK_IMMUTABILITY_PASS");
+    await withCustomerPortalFinanceSavepoint(client,()=>verifyOwner(client,context));
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>verifyOwner(client,{...context,internal:false})),/AUTHORIZATION_REQUIRED/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>creditNote(client,context,904,"CN-OVER","101.00","2026-12-24","Fixture")),/exceeds outstanding/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await creditNote(client,context,904,"CN-904","30.00","2026-12-24","Fixture correction");
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal(await count("customer_portal_credit_notes"),0);
+    const cn=await withCustomerPortalFinanceSavepoint(client,()=>creditNote(client,context,904,"CN-904","30.00","2026-12-24","Fixture correction"));
+    assert.equal(cn.status,"credited");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>creditNote(client,context,904,"CN-904","30.00","2026-12-24","Fixture correction"))).replayed,true);
+    assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r1b.journalEntryId,r2.journalEntryId,cn.journalEntryId]),[
+      {account_id:11,balance:"70.00"},{account_id:12,balance:"-63.00"},{account_id:13,balance:"-7.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
+    ]);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from customer_portal_credit_notes where sales_document_id=904")),/REFUND_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,{salesDocId:904,companyId:1,docNumber:"CP019C-OWNER",reversalDate:"2026-12-24",actor:"owner-fixture",reason:"Fixture"})),/CREDIT_NOTE_REQUIRES_REVIEW/);
+    console.log("CP019D_CREDIT_NOTE_GL_REPLAY_ROLLBACK_PASS");
+    await client.query("CREATE ROLE cp019d_reader NOLOGIN NOSUPERUSER NOBYPASSRLS");
+    const schemaName=(await client.query("SELECT nspname FROM pg_namespace WHERE oid=pg_my_temp_schema()")).rows[0].nspname;
+    assert.match(schemaName,/^pg_temp_[0-9]+$/);
+    await client.query("GRANT USAGE ON SCHEMA "+schemaName+" TO cp019d_reader");
+    await client.query("GRANT SELECT,UPDATE,DELETE ON customer_portal_payment_refunds,customer_portal_credit_notes TO cp019d_reader");
+    await client.query("SET LOCAL ROLE cp019d_reader");
+    assert.equal(await count("customer_portal_credit_notes"),0);
+    assert.equal(await count("customer_portal_payment_refunds"),0);
+    assert.equal((await client.query("UPDATE customer_portal_credit_notes SET reason='forbidden'")).rowCount,0);
+    assert.equal((await client.query("DELETE FROM customer_portal_payment_refunds")).rowCount,0);
+    await client.query("RESET ROLE");
+    assert.equal(await count("customer_portal_credit_notes"),1);
+    assert.equal(await count("customer_portal_payment_refunds"),3);
+    console.log("CP019D_SYNTHETIC_RLS_UNPRIVILEGED_ACCESS_DENIED_PASS");
     await client.query("ROLLBACK");
   }finally{
     await client.query("ROLLBACK").catch(()=>{});

@@ -1819,11 +1819,60 @@ export async function postCustomerPortalRefundAtomic(client:AtomicPostingClient,
   // posting of another journal for the same outgoing bank debit.
   const e=await _postEntryCore(client,{source:"bank_reconciliation",sourceId:args.mutationId,
     sourceModule:"customer_portal",sourceEventId:`customer_portal:refund:${args.paymentId}:bank_mutation:${args.mutationId}`,
-    companyId,journalId:st.bank_journal_id,date,ref:`CP-REFUND-${args.paymentId}`,description:`Refund receipt ${args.refundReference}`,
+    companyId,journalId:st.bank_journal_id,date,ref:`CP-REFUND-${args.paymentId}-${args.mutationId}`,description:`Refund receipt ${args.refundReference}`,
     paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,
     lines:[{accountId:st.ar_account_id,debit:args.amount,credit:0,description:"Customer Portal refund: reopen AR"},
       {accountId:args.bankCoaId,debit:0,credit:args.amount,description:"Actual outgoing refund"}]},"BNK","posted",true);
   return e.id;
+}
+
+/** One immutable credit note per original canonical invoice. The note
+ * reverses only the approved outstanding portion, using the original posted
+ * revenue and PPN line proportions; no invented COA or tax rate. */
+export async function postCustomerPortalCreditNoteAtomic(client:AtomicPostingClient,args:{
+  companyId:number;invoiceId:number;docNumber:string;reference:string;amount:number;date:string;actor:string;reason:string;
+}):Promise<{journalEntryId:number;net:number;tax:number}>{
+  if(args.companyId!==1||!Number.isSafeInteger(args.invoiceId)||args.invoiceId<=0||!args.actor.trim()||!args.reference.trim()||!args.reason.trim()||
+    !Number.isFinite(args.amount)||args.amount<=0||round2(args.amount)!==args.amount)throw Error("CP019D_CREDIT_NOTE_INVALID");
+  const date=new Date(`${args.date}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.date)throw Error("CP019D_CREDIT_NOTE_DATE_INVALID");
+  const orig=await client.execute(sql`SELECT id,journal_id,ref,date::text,status,total_debit,total_credit,source_module,source_event_id
+    FROM accounting_entries WHERE company_id=1 AND source='sales_invoice' AND source_id=${args.invoiceId} FOR UPDATE`);
+  const e=orig.rows[0] as any;
+  if(orig.rows.length!==1||e.status!=="posted"||e.source_module!=="customer_portal"||
+    e.source_event_id!==`customer_portal:invoice:${args.invoiceId}`||e.ref!==args.docNumber||e.date>args.date||
+    Number(e.total_credit)!==Number(e.total_debit)||Number(e.total_credit)<args.amount)throw Error("CP019D_CREDIT_NOTE_ORIGINAL_CONFLICT");
+  const reversed=await client.execute(sql`SELECT id FROM accounting_entries WHERE company_id=1 AND source='reversal' AND source_id=${args.invoiceId}`);
+  if(reversed.rows.length)throw Error("CP019D_CREDIT_NOTE_INVOICE_REVERSED");
+  const settings=await client.execute(sql`SELECT ar_account_id,sales_journal_id FROM accounting_settings WHERE company_id=1 FOR SHARE`);
+  const st=settings.rows[0] as any;
+  if(settings.rows.length!==1||!st?.ar_account_id||st.sales_journal_id!==e.journal_id)throw Error("BLOCKED_CONFIG_CREDIT_NOTE_SETTINGS");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${e.journal_id} AND company_id=1 AND is_active AND type='sales' FOR SHARE`);
+  if(j.rows.length!==1)throw Error("BLOCKED_CONFIG_CREDIT_NOTE_JOURNAL");
+  const ls=await client.execute(sql`SELECT l.account_id,l.debit,l.credit,c.type FROM accounting_entry_lines l
+    JOIN chart_of_accounts c ON c.id=l.account_id AND c.company_id=1 AND c.is_active AND c.is_postable AND NOT c.is_header AND c.status='ACTIVE'
+    WHERE l.entry_id=${e.id} FOR SHARE OF c`);
+  const count=await client.execute(sql`SELECT count(*)::int AS n FROM accounting_entry_lines WHERE entry_id=${e.id}`);
+  const rows=ls.rows as Array<{account_id:number;debit:string;credit:string;type:string}>;
+  const ars=rows.filter(x=>x.account_id===st.ar_account_id&&x.type==="asset"&&Number(x.debit)===Number(e.total_debit)&&Number(x.credit)===0);
+  const rev=rows.filter(x=>x.type==="revenue"&&Number(x.debit)===0&&Number(x.credit)>0);
+  const tax=rows.filter(x=>x.type==="liability"&&Number(x.debit)===0&&Number(x.credit)>0);
+  if(count.rows[0]?.n!==rows.length||ars.length!==1||rev.length!==1||tax.length>1||rows.length!==2+tax.length||
+    round2(Number(rev[0].credit)+Number(tax[0]?.credit??0))!==Number(e.total_credit))throw Error("CP019D_CREDIT_NOTE_ORIGINAL_LINES_CONFLICT");
+  const total=BigInt(Math.round(Number(e.total_credit)*100)),credit=BigInt(Math.round(args.amount*100));
+  const taxCents=BigInt(Math.round(Number(tax[0]?.credit??0)*100));
+  const noteTax=(taxCents*credit+total/2n)/total, noteNet=credit-noteTax;
+  const net=Number(noteNet)/100,taxAmount=Number(noteTax)/100;
+  if(net>Number(rev[0].credit)||taxAmount>Number(tax[0]?.credit??0)||net<0||taxAmount<0)throw Error("CP019D_CREDIT_NOTE_ALLOCATION_INVALID");
+  const lines:PostingLine[]=[{accountId:st.ar_account_id,debit:0,credit:args.amount,description:"Credit note: reduce AR"}];
+  if(net>0)lines.push({accountId:rev[0].account_id,debit:net,credit:0,description:"Credit note: reverse original revenue proportion"});
+  if(taxAmount>0)lines.push({accountId:tax[0].account_id,debit:taxAmount,credit:0,description:"Credit note: reverse original tax proportion"});
+  // Source sales_return + original invoice id; reject conflicting existing
+  // journals rather than allocating another journal or mutating original data.
+  const posted=await _postEntryCore(client,{source:"sales_return",sourceId:args.invoiceId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:credit_note:${args.invoiceId}:${args.reference}`,companyId:1,journalId:e.journal_id,
+    date,ref:`CP-CN-${args.invoiceId}`,description:`Credit note ${args.reference}: ${args.reason}`,createdById:args.actor,lines},"SAL","posted",true);
+  return {journalEntryId:posted.id,net,tax:taxAmount};
 }
 
 /**
@@ -1839,6 +1888,11 @@ export async function postCustomerPortalInvoiceReversalAtomic(
   if(!args.actor.trim()||!args.reason.trim()||!Number.isSafeInteger(args.salesDocId)||args.salesDocId<=0) throw new Error("CUSTOMER_PORTAL_REVERSAL_APPROVAL_REQUIRED");
   const date=new Date(`${args.reversalDate}T00:00:00Z`);
   if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_DATE_INVALID");
+  const creditLedger=await client.execute(sql`SELECT to_regclass('customer_portal_credit_notes') IS NOT NULL AS installed`);
+  if(creditLedger.rows[0]?.installed===true){
+    const notes=await client.execute(sql`SELECT sales_document_id FROM customer_portal_credit_notes WHERE sales_document_id=${args.salesDocId}`);
+    if(notes.rows.length)throw Error("CP019D_CREDIT_NOTE_REQUIRES_REVIEW");
+  }
   const docs=await client.execute(sql`SELECT id,company_id,doc_number,amount_paid,status FROM sales_documents WHERE id=${args.salesDocId} FOR UPDATE`);
   const doc=docs.rows[0] as {company_id:number;doc_number:string;amount_paid:string;status:string}|undefined;
   if(docs.rows.length!==1||doc?.company_id!==companyId||doc.doc_number!==args.docNumber||doc.status!=="cancelled"||doc.amount_paid==null||Number(doc.amount_paid)!==0) throw new Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");

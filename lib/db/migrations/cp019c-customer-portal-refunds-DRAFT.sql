@@ -1,11 +1,11 @@
 -- CP-019C source proposal. Do not run on any live DB under this draft.
--- Immutable full receipt refunds, only after independent outgoing bank evidence.
+-- Immutable partial and full receipt refunds, only after independent outgoing bank evidence.
 CREATE TABLE IF NOT EXISTS public.customer_portal_payment_refunds (
-  payment_id INTEGER PRIMARY KEY REFERENCES public.payments(id),
+  payment_id INTEGER NOT NULL REFERENCES public.payments(id),
   company_id INTEGER NOT NULL CHECK(company_id=1),
   sales_document_id INTEGER NOT NULL REFERENCES public.sales_documents(id),
   bank_mutation_id INTEGER NOT NULL UNIQUE REFERENCES public.bank_mutations(id),
-  refund_reference TEXT NOT NULL UNIQUE CHECK(refund_reference ~ '^[A-Za-z0-9_-]{4,160}$'),
+  refund_reference TEXT PRIMARY KEY CHECK(refund_reference ~ '^[A-Za-z0-9_-]{4,160}$'),
   amount NUMERIC(14,2) NOT NULL CHECK(amount>0),
   journal_entry_id INTEGER NOT NULL UNIQUE REFERENCES public.accounting_entries(id),
   owner_id TEXT NOT NULL,
@@ -80,4 +80,25 @@ END
 $cp$;
 DROP TRIGGER IF EXISTS cp019c_protect_refund ON public.customer_portal_payment_refunds;
 CREATE TRIGGER cp019c_protect_refund BEFORE UPDATE OR DELETE ON public.customer_portal_payment_refunds
+FOR EACH ROW EXECUTE FUNCTION public.cp019c_protect_refund();
+
+-- CP-019D: partial refunds and credit note draft, never apply to live DB here.
+REVOKE ALL ON public.customer_portal_payment_refunds FROM PUBLIC;
+CREATE INDEX IF NOT EXISTS cp019d_refund_payment_idx ON public.customer_portal_payment_refunds(payment_id);
+CREATE TABLE IF NOT EXISTS public.customer_portal_credit_notes (
+  sales_document_id INTEGER PRIMARY KEY REFERENCES public.sales_documents(id),
+  company_id INTEGER NOT NULL CHECK(company_id=1),
+  credit_reference TEXT NOT NULL UNIQUE CHECK(credit_reference ~ '^[A-Za-z0-9_-]{4,160}$'),
+  amount NUMERIC(14,2) NOT NULL CHECK(amount>0),
+  net_amount NUMERIC(14,2) NOT NULL CHECK(net_amount>=0),
+  tax_amount NUMERIC(14,2) NOT NULL CHECK(tax_amount>=0),
+  journal_entry_id INTEGER NOT NULL UNIQUE REFERENCES public.accounting_entries(id),
+  owner_id TEXT NOT NULL, credit_date DATE NOT NULL, reason TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK(net_amount+tax_amount=amount)
+);
+ALTER TABLE public.customer_portal_credit_notes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.customer_portal_credit_notes FROM PUBLIC;
+DROP TRIGGER IF EXISTS cp019c_protect_credit_note ON public.customer_portal_credit_notes;
+CREATE TRIGGER cp019c_protect_credit_note BEFORE UPDATE OR DELETE ON public.customer_portal_credit_notes
 FOR EACH ROW EXECUTE FUNCTION public.cp019c_protect_refund();
