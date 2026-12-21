@@ -47,7 +47,8 @@ export async function processCustomerPortalFinance(options: {
   const schema=await client.query(`SELECT count(*)::int AS ready FROM pg_catalog.pg_class c
     WHERE c.oid IN (to_regclass('customer_portal_invoice_finance_events'),to_regclass('customer_portal_payment_refunds'),to_regclass('customer_portal_credit_notes'))
       AND c.relrowsecurity AND c.relforcerowsecurity AND has_table_privilege(c.oid,'SELECT')`);
-  if(schema.rows[0]?.ready!==3)throw manualReview("CP022 protected finance schema missing");
+  const admission=await client.query("SELECT to_regclass('cp022_admitted_bank_unique') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('customer_portal_settlement_batches') AND attname='cp022_admitted' AND NOT attisdropped) AS ready");
+  if(schema.rows[0]?.ready!==3||admission.rows[0]?.ready!==true)throw manualReview("CP022 protected finance schema missing");
   const postingClient = drizzle(client) as unknown as AtomicPostingClient;
   const limit = options.limit ?? 50;
   const sourcePaymentIds = options.sourcePaymentIds ?? null;

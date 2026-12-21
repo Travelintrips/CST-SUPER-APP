@@ -123,7 +123,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       CREATE TEMP TABLE bank_reconciliation_matches(id serial primary key,mutation_id int,candidate_type text,candidate_source text,candidate_id text,status text,amount_match boolean,order_id_match boolean,match_reason text);
       CREATE TEMP TABLE bank_reconciliation_audit(id serial primary key,mutation_id int,action text,actor text,meta jsonb);
       CREATE TEMP TABLE customer_portal_settlement_batches(id bigserial primary key,company_id int,provider_code text,bank_account_id text,settlement_date date,gross_amount numeric,mdr_amount numeric,fixed_fee_amount numeric,fee_tax_amount numeric,net_amount numeric,status text,settlement_journal_id int,canonical_bank_mutation_id int,canonical_key text unique,cp022_admitted boolean not null default false);
-      CREATE UNIQUE INDEX fixture_cp022_admitted_bank ON customer_portal_settlement_batches(canonical_bank_mutation_id) WHERE cp022_admitted;
+      CREATE UNIQUE INDEX cp022_admitted_bank_unique ON customer_portal_settlement_batches(canonical_bank_mutation_id) WHERE cp022_admitted;
       CREATE TEMP TABLE customer_portal_settlement_items(id bigserial primary key,settlement_id bigint references customer_portal_settlement_batches(id),payment_id int unique,gross_amount numeric,status text default 'active');
       INSERT INTO sales_documents VALUES(901,1,'CP019B-FIXTURE',0,'cancelled'),(903,1,'CP019B-PAID',100,'cancelled');
       INSERT INTO payments VALUES(301,1,'sales',903,'paid',40),(302,1,'sales',903,'paid',60),(303,1,'sales',903,'paid',40),(304,1,'sales',901,'pending',10);

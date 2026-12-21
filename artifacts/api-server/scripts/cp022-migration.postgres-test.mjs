@@ -14,6 +14,8 @@ test("CP-022 exact DRAFT migrations on disposable PostgreSQL public schema with 
   try{
     assert.deepEqual((await client.query("select current_database() db,current_user owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     assert.equal((await client.query("select to_regclass('public.sales_documents') is null as clean")).rows[0].clean,true);
+    assert.equal((await client.query("select current_setting('server_version_num')::int as version")).rows[0].version,170006);
+    console.log("CP022_POSTGRES_17_6_PARITY_PASS");
     await client.query("BEGIN");
     // These are deliberately synthetic tables with types/constraints reproduced
     // from read-only CST-DEV catalog inspection; no active records/credentials.
@@ -77,7 +79,7 @@ CREATE TYPE public.sales_invoice_status AS ENUM ('none','to_invoice','invoiced')
       await assert.rejects(sp(()=>q("select * from public.customer_portal_invoice_finance_events")),{code:"42501"});
       await q("RESET ROLE");
     }
-    const insert="insert into public.customer_portal_invoice_finance_events(sales_document_id,company_id,customer_id,correlation_id,doc_number,invoice_number,invoice_date,due_date,net_amount,tax_amount,gross_amount,currency,product_scope,tax_rule_id,tax_rate,tax_treatment) values($1,$2,42,'customer_portal:invoice:'||$1||':issued','QA','INV-QA','2026-12-21','2027-01-21',90,10,100,'IDR','goods',44,.1,'exclusive')";
+    const insert="insert into public.customer_portal_invoice_finance_events(sales_document_id,company_id,customer_id,correlation_id,doc_number,invoice_number,invoice_date,due_date,net_amount,tax_amount,gross_amount,currency,product_scope,tax_rule_id,tax_rate,tax_treatment) values($1::int,$2::int,42,'customer_portal:invoice:'||($1::int)::text||':issued','QA','INV-QA','2026-12-21','2027-01-21',90,10,100,'IDR','goods',44,.1,'exclusive')";
     await q("SET LOCAL ROLE cp022_portal_producer");
     await q(insert,[1,1]);
     await assert.rejects(sp(()=>q(insert,[2,2])),{code:"42501"});
