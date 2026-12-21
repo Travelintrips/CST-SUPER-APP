@@ -228,23 +228,24 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         tax_rule_id int,tax_rate numeric,tax_direction text,bank_account_id int,bank_account_number text,bank_name text,
         currency_code text,settlement_delay_business_days int,mdr_rate numeric,fixed_provider_fee numeric,fee_tax_rate numeric,fee_tax_inclusive boolean,
         receiving_bank_coa_id int,revenue_coa_id int,tax_output_coa_id int,mdr_expense_coa_id int
-      ) LANGUAGE sql AS $fixture$ SELECT 4,1,2,3,'fixture',44,.1,'output',8,'fixture','fixture','IDR',1,.025,0::numeric,0::numeric,false,15,12,13,16 WHERE $1=1 AND $2='qris' AND $3='fixture' $fixture$;
+      ) LANGUAGE sql AS $fixture$ SELECT 4,1,2,3,'fixture',44,.1,'output',8,'fixture','fixture','IDR',1,CASE WHEN $2='portal_manual' THEN 0::numeric ELSE .025 END,0::numeric,0::numeric,false,15,12,13,16 WHERE $1=1 AND (($2='qris' AND $3='fixture') OR ($2='portal_manual' AND $3='portal_manual')) $fixture$;
       INSERT INTO sales_documents(id,company_id,doc_number,amount_paid,status,payment_status) VALUES(904,1,'CP019C-OWNER',100,'confirmed','paid');
       INSERT INTO payments VALUES(405,1,'sales',904,'paid',40),(406,1,'sales',904,'paid',60);
       INSERT INTO customer_payment_finance_events(source_payment_id,company_id,source_project,event_type,payment_provider,provider_reference,amount,currency,sales_document_id,correlation_id)
         VALUES(405,1,'customer_portal','payment_confirmed','fixture','PAYREF-405',40,'IDR',904,'CP405'),
-              (406,1,'customer_portal','payment_confirmed','fixture','PAYREF-406',60,'IDR',904,'CP406');
+              (406,1,'customer_portal','payment_confirmed','portal_manual','cp019d-manual-event',60,'IDR',904,'customer_portal:payment:406:payment_confirmed');
+      UPDATE customer_payment_finance_events SET payment_method='portal_manual' WHERE source_payment_id=406;
       INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
         (105,77,'2026-12-22','BANK-105','Settlement PAYREF-405',39,0,8,'DRAFT'),
-        (106,77,'2026-12-23','BANK-106','Settlement PAYREF-406',58.5,0,8,'DRAFT'),
+        (106,77,'2026-12-23','BANK-106','Settlement cp019d-manual-event',60,0,8,'DRAFT'),
         (107,77,'2026-12-24','BANK-107','Refund PAYREF-405 REFUND-405',0,15,8,'DRAFT'),
-        (108,77,'2026-12-24','BANK-108','Refund PAYREF-406 WRONG-REF',0,60,8,'DRAFT'),
+        (108,77,'2026-12-24','BANK-108','Refund cp019d-manual-event WRONG-REF',0,60,8,'DRAFT'),
         (109,77,'2026-12-24','BANK-109','Refund PAYREF-406 REFUND-406',0,60,8,'DRAFT'),
         (110,77,'2026-12-24','BANK-110','Refund PAYREF-405 REFUND-405B',0,25,8,'DRAFT'),
         (111,77,'2026-12-24','BANK-111','Refund PAYREF-405 REFUND-405C',0,30,8,'DRAFT');
       INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
         (205,1,8,'2026-12-22',39,0,39,'IN','BANK-105','bank_import',77,105,'unmatched'),
-        (206,1,8,'2026-12-23',58.5,0,58.5,'IN','BANK-106','bank_import',77,106,'unmatched'),
+        (206,1,8,'2026-12-23',60,0,60,'IN','BANK-106','bank_import',77,106,'unmatched'),
         (207,1,8,'2026-12-24',0,15,15,'OUT','BANK-107','bank_import',77,107,'unmatched'),
         (208,1,8,'2026-12-24',0,60,60,'OUT','BANK-108','bank_import',77,108,'unmatched'),
         (209,1,8,'2026-12-24',0,60,60,'OUT','BANK-109','bank_import',77,109,'unmatched'),
@@ -287,6 +288,8 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205))).replayed,true);
     const second=await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206));
     assert.equal(second.status,"posted");
+    assert.deepEqual((await client.query("select payment_method,payment_provider from accounting_entries where id=$1",[second.journalEntryId])).rows[0],{payment_method:"transfer",payment_provider:"portal_manual"});
+    console.log("CP019D_MANUAL_EVENT_ACTUAL_CONSUMER_BANK_AR_GL_PASS");
     const invoiceGL=(await client.query("select id from accounting_entries where source='sales_invoice' and source_id=904")).rows[0].id;
     const bal=async(ids)=>(await client.query("select account_id,sum(debit-credit)::text as balance from accounting_entry_lines where entry_id=any($1::int[]) group by account_id order by account_id",[ids])).rows;
     assert.equal((await bal([invoiceGL,first.journalEntryId,second.journalEntryId]))[0].balance,"0.00");
@@ -311,7 +314,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal((await client.query("select count(*)::int n from payments where id in(405,406) and status='paid'")).rows[0].n,2);
     assert.equal(await count("customer_portal_payment_refunds"),3);
     assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r1b.journalEntryId,r2.journalEntryId]),[
-      {account_id:11,balance:"100.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
+      {account_id:11,balance:"100.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"-1.00"},{account_id:16,balance:"1.00"}
     ]);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutations set status='void' where id=207")),/CANONICAL_BANK_LINK_IMMUTABLE/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutation_imports set journal_entry_id=null where id=107")),/CANONICAL_IMPORT_IMMUTABLE/);
@@ -330,7 +333,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(cn.status,"credited");
     assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>creditNote(client,context,904,"CN-904","30.00","2026-12-24","Fixture correction"))).replayed,true);
     assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r1b.journalEntryId,r2.journalEntryId,cn.journalEntryId]),[
-      {account_id:11,balance:"70.00"},{account_id:12,balance:"-63.00"},{account_id:13,balance:"-7.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
+      {account_id:11,balance:"70.00"},{account_id:12,balance:"-63.00"},{account_id:13,balance:"-7.00"},{account_id:15,balance:"-1.00"},{account_id:16,balance:"1.00"}
     ]);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from customer_portal_credit_notes where sales_document_id=904")),/REFUND_IMMUTABLE/);
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>reverse(qc,{salesDocId:904,companyId:1,docNumber:"CP019C-OWNER",reversalDate:"2026-12-24",actor:"owner-fixture",reason:"Fixture"})),/CREDIT_NOTE_REQUIRES_REVIEW/);

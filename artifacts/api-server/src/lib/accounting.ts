@@ -1791,7 +1791,7 @@ export async function postCustomerPortalSettlementAtomic(
   const e=await _postEntryCore(client,{source:"sales_payment",sourceId:args.paymentId,sourceModule:"customer_portal",
     sourceEventId:`customer_portal:payment:${args.paymentId}:bank_mutation:${args.mutationId}`,
     companyId,journalId,date,ref,description:`Customer Portal settlement ${ref}`,
-    paymentMethod:"qris",paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,lines},"BNK","posted",true);
+    paymentMethod:args.providerCode==="portal_manual"?"transfer":"qris",paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,lines},"BNK","posted",true);
   return e.id;
 }
 
