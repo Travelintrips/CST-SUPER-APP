@@ -1,4 +1,4 @@
-name: CP-022 CST-DEV schema parity and isolated finance release gate
+name: CP-023 legacy settlement quarantine and isolated finance release gate
 on:
   pull_request:
     branches: [main]
@@ -8,6 +8,8 @@ on:
       - 'artifacts/api-server/src/lib/accounting.ts'
       - 'lib/db/migrations/cp021-*'
       - 'lib/db/migrations/cp022-*'
+      - 'lib/db/migrations/cp023-*'
+      - 'artifacts/api-server/scripts/cp023-*'
       - 'artifacts/api-server/scripts/cp022-*'
       - 'artifacts/api-server/src/routes/financeGovernance.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
@@ -69,6 +71,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
         run: node --test artifacts/api-server/scripts/cp022-migration.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP023 quarantine and exact rollback in disposable PostgreSQL
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp023-legacy-settlement.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise Finance Owner component in synthetic DOM

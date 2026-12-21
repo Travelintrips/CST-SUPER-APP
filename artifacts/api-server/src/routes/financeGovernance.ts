@@ -7,6 +7,7 @@ import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
+import { auditCustomerPortalLegacySettlements,quarantineCustomerPortalLegacyGroup } from "../lib/customerPortalLegacyRepair.js";
 import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee,recognizeCustomerPortalInvoice } from "../lib/customerPortalFinanceOwner.js";
 import { sql } from "drizzle-orm";
 import { customerPortalAgingAndGl } from "../lib/customerPortalFinanceReport.js";
@@ -158,6 +159,42 @@ router.post("/customer-portal/aging-gl",requireFinanceApproveRole,async(req:Requ
     await client.query("ROLLBACK");
     const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
     return res.status(auth?403:409).json({code:"CP020_REPORT_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+// CP-023: explicit DEV-only owner actions, disabled independently by default.
+router.post("/customer-portal/legacy-settlement-audit",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP023_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await auditCustomerPortalLegacySettlements(client,context.companyId);
+    await client.query("ROLLBACK");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP023_AUDIT_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/legacy-settlement-quarantine",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled()||process.env.CUSTOMER_PORTAL_LEGACY_QUARANTINE_ENABLED!=="true")
+    return res.status(404).json({code:"CP023_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {mutationId,expectedDigest,reason,decision}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await quarantineCustomerPortalLegacyGroup(client,{companyId:context.companyId,ownerId:context.userId,
+      mutationId,expectedDigest,reason,decision});
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP023_QUARANTINE_REJECTED"});
   }finally{client.release()}
 });
 router.post("/customer-portal/cancel-invoice",requireFinanceApproveRole,async(req:Request,res:Response)=>{
