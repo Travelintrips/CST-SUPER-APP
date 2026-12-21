@@ -7,6 +7,7 @@ import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
+import { prepareCustomerPortalLegacyRecovery,verifyCustomerPortalLegacyRecoverySnapshot } from "../lib/customerPortalLegacyRecovery.js";
 import { triageCustomerPortalLegacySettlements } from "../lib/customerPortalLegacyTriage.js";
 import { auditCustomerPortalLegacySettlements,quarantineCustomerPortalLegacyGroup } from "../lib/customerPortalLegacyRepair.js";
 import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee,recognizeCustomerPortalInvoice } from "../lib/customerPortalFinanceOwner.js";
@@ -194,6 +195,25 @@ router.post("/customer-portal/legacy-settlement-triage",requireFinanceApproveRol
     await client.query("ROLLBACK");
     const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
     return res.status(auth?403:409).json({code:"CP024_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+// CP025 plan/revalidation is read-only. It cannot approve or execute correction.
+router.post("/customer-portal/legacy-recovery-plan",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP025_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const expected=req.body?.expectedDigest;
+    const result=expected===undefined?await prepareCustomerPortalLegacyRecovery(client,context.companyId):
+      await verifyCustomerPortalLegacyRecoverySnapshot(client,context.companyId,expected);
+    await client.query("ROLLBACK");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP025_REVIEW_REQUIRED"});
   }finally{client.release()}
 });
 router.post("/customer-portal/legacy-settlement-quarantine",requireFinanceApproveRole,async(req:Request,res:Response)=>{

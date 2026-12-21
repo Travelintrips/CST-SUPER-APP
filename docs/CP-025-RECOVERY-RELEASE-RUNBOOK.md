@@ -1,0 +1,15 @@
+# CP-025 — recovery preparation and release gate (DRAFT)
+
+## Scope
+Only source and disposable PostgreSQL 17.6 acceptance. No real backup, restore, migration, deployment, bank posting, OTP or worker action. No new grant, database mutation endpoint or approval authority.
+
+## Review and recovery
+1. Obtain independent original statement/import, payment/invoice/finance event and original journal/reversal lineage for each affected group. Keep missing/ambiguous evidence HOLD. Do not invent replacements, change bank dates, replay posting or select a winning batch solely from amounts.
+2. Finance Owner can request the read-only recovery plan via existing DEV authentication. It lists groups and missing evidence, fingerprints all linked source records (hash only) and binds the snapshot to the manifest digest. Revalidate against the current snapshot before further review; reject stale or malformed digest. Matching digest is not approval or a signature.
+3. Before an actual maintenance request: verify target identity, source HEAD, schema and least privilege, capture an access-controlled target backup plus necessary global role/config metadata with appropriate DBA authority, and independently restore into a separate environment. Compare tables, counts, row fingerprints, schema, constraints, ACLs, RLS, triggers and finance reports. Never restore over the original database or drop historical review evidence. Confirm PITR/backup retention separately.
+4. Simulate a written correction proposal using original evidence; verify per-invoice AR Aging, GL, balance sheet and bank statement reconciliation, journal dates/period locks, independent readback, replay and rollback. A balanced journal alone is not reconciliation.
+5. Finance Owner must explicitly approve exact evidence, group scope, source digest, backup/restore verification, expected before/after amounts and authorized maintenance window through existing OTP flow. CP025 does not create or consume approval, grant maintenance privileges, or execute the correction. Future authorization requires a separately reviewed implementation and consent.
+6. Actual maintenance remains HOLD until independent original evidence, real target backup/restore, full hosted DEV acceptance, role mapping, migration approval and release gates are separately verified. A restored fixture or exact manifest cannot override this gate.
+
+## Synthetic rehearsal
+The workflow uses only the existing disposable CI PostgreSQL service and a second database in the same container. pg_dump custom format/pg_restore verifies logical table contents and catalog parity, including constraints and security. Global roles are shared in this rehearsal; it is not proof of cross-server identity restoration or active backup. Simulated changes to synthetic bank/payment/GL rows roll back; original fixture and restored copy match the baseline. Earlier canonical lifecycle and AR/GL regression tests run separately. No actual correction journal is simulated without independent evidence.
