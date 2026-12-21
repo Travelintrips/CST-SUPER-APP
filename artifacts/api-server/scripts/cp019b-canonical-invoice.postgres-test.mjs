@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
 import {createRequire} from "node:module";
 import {resolve,dirname} from "node:path";
 import {pathToFileURL,fileURLToPath} from "node:url";
@@ -19,6 +20,11 @@ const owner=resolve(repo,"artifacts/api-server/src/lib/customerPortalFinanceOwne
 const lib=dirname(owner);
 const schema=resolve(repo,"lib/db/src/schema/accounting.ts");
 const currency=resolve(repo,"artifacts/api-server/src/lib/currencyTolerance.ts");
+const portalDir=process.env.CP021_PORTAL_DIR;
+const expectedPortal=process.env.CP021_PORTAL_SHA;
+assert.ok(portalDir&&/^[a-f0-9]{40}$/.test(expectedPortal??""),"paired Portal checkout required");
+assert.equal(execFileSync("git",["-C",portalDir,"rev-parse","HEAD"],{encoding:"utf8"}).trim(),expectedPortal);
+const portal=resolve(portalDir,"server/billing-operations.mjs");
 const connectionString="postgresql://cp019b_fixture:cp019b-fixture-only@127.0.0.1:55433/cp019b_fixture";
 
 test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no global DB)",async()=>{
@@ -33,13 +39,15 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       stdin:{contents:
         "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic,lockCustomerPortalPostingPeriod} from "+JSON.stringify(accounting)+";\n"+
         "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
-        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee} from "+JSON.stringify(owner)+";\n"+
+        "export {recognizeCustomerPortalInvoice,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee} from "+JSON.stringify(owner)+";\n"+
         "export {customerPortalAgingAndGl} from "+JSON.stringify(resolve(lib,"customerPortalFinanceReport.ts"))+";\n"+
         "export {syncArFromSalesDocsAtomic} from "+JSON.stringify(resolve(lib,"arApEngine.ts"))+";\n"+
+        "export {issuedInvoiceEvent,manualFinanceEvent} from "+JSON.stringify(portal)+";\n"+
         "export {accountingEntriesTable,accountingEntryLinesTable} from "+JSON.stringify(schema)+";",
         resolveDir:repo,sourcefile:"cp019b-test-entry.ts",loader:"ts"},
       bundle:true,platform:"node",format:"esm",packages:"external",outfile:output,
       plugins:[{name:"isolated-fixture-boundary",setup(b){
+        b.onResolve({filter:/^\.\/(db|storage|notification-service)\.mjs$/},args=>args.importer.startsWith(portalDir+"/")?{path:"portal-deny-"+args.path,namespace:"fixture"}:null);
         b.onResolve({filter:/^@workspace\/db$/},()=>({path:"db",namespace:"fixture"}));
         b.onResolve({filter:/^\.\/accountingSeed\.js$/},()=>({path:"seed",namespace:"fixture"}));
         b.onResolve({filter:/^\.\/logger\.js$/},()=>({path:"logger",namespace:"fixture"}));
@@ -48,6 +56,9 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         b.onResolve({filter:/^\.\/(financeBoundary|customerPortalFinanceConsumer|customerPortalSettlementAdapter|customerPortalNetTotals|customerPortalArContract|customerPortalFinanceSavepoint|financeProjectConfigResolver)\.js$/},args=>({path:resolve(lib,args.path.replace(/\.js$/,".ts"))}));
         b.onResolve({filter:/^\./},args=>args.importer===accounting?{path:args.path,external:true}:null);
         b.onLoad({filter:/.*/,namespace:"fixture"},args=>{
+          if(args.path==="portal-deny-./db.mjs")return {contents:"export const pool=new Proxy({}, {get(){throw Error('PORTAL_GLOBAL_DB_FORBIDDEN')}});export function query(){throw Error('PORTAL_GLOBAL_DB_FORBIDDEN')}"};
+          if(args.path==="portal-deny-./storage.mjs")return {contents:"export function signedPaymentProofUrl(){throw Error('STORAGE_FORBIDDEN')}"};
+          if(args.path==="portal-deny-./notification-service.mjs")return {contents:"export function notifyAdmins(){throw Error('NOTIFY_FORBIDDEN')} export function notifyPortalCustomers(){throw Error('NOTIFY_FORBIDDEN')} export function bestEffortNotificationWrite(){throw Error('NOTIFY_FORBIDDEN')}"};
           if(args.path==="db")return {contents:
             "export * from "+JSON.stringify(schema)+";\n"+
             "export const db=new Proxy({}, {get(){throw Error('GLOBAL_DB_FORBIDDEN_IN_CP019B')}});",
@@ -57,7 +68,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,lockCustomerPortalPostingPeriod:lockPeriod,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,cancelCustomerPortalInvoice:cancelInvoice,correctCustomerPortalFee:correctFee,customerPortalAgingAndGl:aging,syncArFromSalesDocsAtomic:syncAr,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {recognizeCustomerPortalInvoice:recognize,issuedInvoiceEvent:produceInvoice,manualFinanceEvent:producePayment,postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,lockCustomerPortalPostingPeriod:lockPeriod,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,issueCustomerPortalCreditNote:creditNote,verifyCustomerPortalOwner:verifyOwner,cancelCustomerPortalInvoice:cancelInvoice,correctCustomerPortalFee:correctFee,customerPortalAgingAndGl:aging,syncArFromSalesDocsAtomic:syncAr,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -206,7 +217,13 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         ADD COLUMN invoice_status text DEFAULT 'invoiced',ADD COLUMN total_amount numeric DEFAULT 90,
         ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN grand_total numeric DEFAULT 100,
         ADD COLUMN customer_name text DEFAULT 'CP019C fixture',ADD COLUMN invoice_date date DEFAULT '2026-12-21',
-        ADD COLUMN updated_at timestamptz;
+        ADD COLUMN updated_at timestamptz,ADD COLUMN customer_id int DEFAULT 42,ADD COLUMN product_scope text DEFAULT 'goods',
+        ADD COLUMN tax_rate_id int DEFAULT 44,ADD COLUMN tax_treatment text DEFAULT 'exclusive';
+      ALTER TABLE payments ADD COLUMN provider text,ADD COLUMN provider_order_id text,ADD COLUMN provider_merchant_trade_no text,
+        ADD COLUMN payment_method text,ADD COLUMN payment_url text,ADD COLUMN raw jsonb,ADD COLUMN paid_at timestamptz;
+      CREATE TEMP TABLE tax_rules(id int primary key,company_id int,tax_rate numeric);
+      INSERT INTO tax_rules VALUES(44,1,.1);
+      CREATE TEMP TABLE sales_document_lines(document_id int,service_scope text);
       ALTER TABLE customer_finance_processing ADD COLUMN correlation_id text,
         ADD COLUMN attempts int DEFAULT 0,ADD COLUMN processed_at timestamptz,
         ALTER COLUMN available_at SET DEFAULT NOW(),ALTER COLUMN status SET DEFAULT 'pending',ADD UNIQUE(source_project,source_payment_id,event_type);
@@ -214,7 +231,8 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         ADD COLUMN payment_method text DEFAULT 'qris',ADD COLUMN paid_at timestamptz DEFAULT '2026-12-21T00:00:00Z',
         ADD COLUMN correlation_id text,ADD COLUMN product_scope text DEFAULT 'goods',ADD COLUMN service_scope text,
         ADD COLUMN tax_rule_id int DEFAULT 44,ADD COLUMN tax_rate numeric DEFAULT .1,ADD COLUMN tax_treatment text DEFAULT 'exclusive',
-        ADD COLUMN tax_amount numeric DEFAULT 10;
+        ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN id serial,ADD COLUMN customer_id int,ADD COLUMN confirmed_at timestamptz,
+        ADD COLUMN schema_version int,ADD UNIQUE(source_project,source_payment_id,event_type);
       CREATE TEMP TABLE users(id text primary key,role text,company_id int);
       CREATE TEMP TABLE sessions(sid text primary key,sess jsonb,expire timestamptz);
       CREATE TEMP TABLE user_allowed_companies(user_id text,company_id int);
@@ -234,9 +252,9 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       INSERT INTO sales_documents(id,company_id,doc_number,amount_paid,status,payment_status) VALUES(904,1,'CP019C-OWNER',100,'confirmed','paid');
       INSERT INTO payments VALUES(405,1,'sales',904,'paid',40),(406,1,'sales',904,'paid',60);
       INSERT INTO customer_payment_finance_events(source_payment_id,company_id,source_project,event_type,payment_provider,provider_reference,amount,currency,sales_document_id,correlation_id)
-        VALUES(405,1,'customer_portal','payment_confirmed','fixture','PAYREF-405',40,'IDR',904,'CP405'),
-              (406,1,'customer_portal','payment_confirmed','portal_manual','cp019d-manual-event',60,'IDR',904,'customer_portal:payment:406:payment_confirmed');
-      UPDATE customer_payment_finance_events SET payment_method='portal_manual' WHERE source_payment_id=406;
+        VALUES(405,1,'customer_portal','payment_confirmed','fixture','PAYREF-405',40,'IDR',904,'CP405');
+      UPDATE payments SET provider='paylabs',provider_order_id='portal-904-cp019d-manual-event',provider_merchant_trade_no='cp019d-manual-event',
+        payment_method='portal_manual',raw='{"source":"customer_portal","idempotencyKey":"cp019d-manual-event"}',paid_at='2026-12-21T00:00:00Z' WHERE id=406;
       INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
         (105,77,'2026-12-22','BANK-105','Settlement PAYREF-405',39,0,8,'DRAFT'),
         (106,77,'2026-12-23','BANK-106','Settlement cp019d-manual-event',60,0,8,'DRAFT'),
@@ -271,6 +289,21 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
     process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS="enabled";
     assert.equal(enabled(),true);
+    // Exact source producer from pinned Portal commit runs on the same transaction.
+    // Only fixture schema qualifiers are redirected; no production DB, provider,
+    // notifications or worker. Existing Portal CI separately tests full HTTP/handlers.
+    const portalDb=(sql,args)=>client.query(sql.replaceAll("public.","pg_temp."),args);
+    const manualPayment=(await client.query("select * from payments where id=406")).rows[0];
+    const manualInvoice=(await client.query("select * from sales_documents where id=904")).rows[0];
+    const eventId=await producePayment(portalDb,manualInvoice,manualPayment,false);
+    assert.equal(await producePayment(portalDb,manualInvoice,manualPayment,true),eventId);
+    await client.query("update payments set provider_merchant_trade_no='forged-reference' where id=406");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/provenance mismatch/);
+    await client.query("update payments set provider_merchant_trade_no='cp019d-manual-event' where id=406");
+    await client.query("update customer_payment_finance_events set tax_rate=.2 where source_payment_id=406");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206)),/tax snapshot mismatch/);
+    await client.query("update customer_payment_finance_events set tax_rate=.1 where source_payment_id=406");
+    console.log("CP021_PAIRED_MANUAL_EVENT_PRODUCER_REPLAY_PROVENANCE_PASS");
     for(const bad of [{...context,userId:"other-admin",sessionId:"other-session"},{...context,sessionId:"expired-session"},
       {...context,sessionId:"nonotp-session"},{...context,sessionId:"stale-otp"},{...context,internal:false},{...context,companyId:2},{...context,origin:"https://wrong.invalid"},{...context,sessionId:"other-session"}]){
       await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,bad,405,205)),/AUTHORIZATION_REQUIRED/);
@@ -355,7 +388,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(await count("customer_portal_payment_refunds"),3);
     console.log("CP019D_SYNTHETIC_RLS_UNPRIVILEGED_ACCESS_DENIED_PASS");
     // CP-020 continues the same actual isolated PostgreSQL lifecycle.
-    await client.query(`ALTER TABLE sales_documents ADD COLUMN due_date date,ADD COLUMN customer_id int,
+    await client.query(`ALTER TABLE sales_documents ADD COLUMN due_date date,
       ADD COLUMN invoice_number text,ADD COLUMN cancelled_at timestamptz,ADD COLUMN cancelled_by text,ADD COLUMN cancel_reason text;
       UPDATE sales_documents SET due_date='2026-11-01' WHERE id=904;
       INSERT INTO chart_of_accounts VALUES(17,1,'expense',true,true,false,'ACTIVE'),(18,2,'expense',true,true,false,'ACTIVE');
@@ -369,6 +402,10 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     const cp020ddl=(await readFile(resolve(repo,"lib/db/migrations/cp020-customer-portal-ledger-DRAFT.sql"),"utf8"))
       .replace(/public\.(?=(?:accounting_entries|accounting_entry_lines|cp020_protect_))/g,"pg_temp.");
     await client.query(cp020ddl);
+    const cp021ddl=await readFile(resolve(repo,"lib/db/migrations/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
+    const pairedDdl=await readFile(resolve(portalDir,"docs/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
+    assert.equal(cp021ddl,pairedDdl,"paired migration must be identical");
+    await client.query(cp021ddl.replaceAll("public.","pg_temp."));
     // Replay legacy sync twice: absolute paid snapshot, not payment increment;
     // existing customer portal invoices must never be inserted in legacy AR.
     assert.equal(await syncAr(qc,1,"2026-12"),2); // 905 not yet CP-tagged, 906 legacy
@@ -437,6 +474,42 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(finalReport.totalOutstanding,"70.00");assert.equal(finalReport.glAr,"70.00");
     assert.equal(finalReport.totalDebit,finalReport.totalCredit);
     console.log("CP020_APPEND_ONLY_FEE_CORRECTION_EXACT_GL_REPLAY_IMMUTABILITY_PASS");
+
+    // No payments seeded for this invoice: independently issued by the real
+    // Portal writer and posted by real Owner + canonical GL in one fixture.
+    await client.query(`INSERT INTO sales_documents(id,company_id,doc_number,customer_id,amount_paid,status,invoice_status,payment_status,grand_total,invoice_date,due_date,invoice_number)
+      VALUES(907,1,'CP021-UNPAID',42,0,'confirmed','invoiced','unpaid',100,'2026-12-21','2027-01-21','INV-CP021-UNPAID')`);
+    const issued=(await client.query("select * from sales_documents where id=907")).rows[0];
+    await produceInvoice(portalDb,issued,false);
+    await produceInvoice(portalDb,issued,true);
+    assert.equal(await count("customer_portal_invoice_finance_events"),1);
+    const pendingIssue=await aging(client,1,"2026-12-24");
+    assert.equal(pendingIssue.issuanceEventSchemaInstalled,true);
+    assert.equal(pendingIssue.reconciled,false);
+    assert.equal(pendingIssue.unrecognizedInvoiceAmount,"100.00");
+    assert.ok(pendingIssue.issues.includes("UNPOSTED_INVOICE:907"));
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>recognize(client,{...context,companyId:2},907)),/AUTHORIZATION_REQUIRED/);
+    await client.query("update sales_documents set tax_amount=11 where id=907");
+    assert.ok((await aging(client,1,"2026-12-24")).issues.includes("INVOICE_EVENT_MISMATCH:907"));
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>recognize(client,context,907)),/snapshot mismatch/);
+    await client.query("update sales_documents set tax_amount=10 where id=907");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("UPDATE customer_portal_invoice_finance_events SET gross_amount=101 WHERE sales_document_id=907")),/CP021_INVOICE_EVENT_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await recognize(client,context,907);
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal((await client.query("select count(*)::int n from accounting_entries where source='sales_invoice' and source_id=907")).rows[0].n,0);
+    const recognized=await withCustomerPortalFinanceSavepoint(client,()=>recognize(client,context,907));
+    assert.equal(recognized.status,"posted");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>recognize(client,context,907))).replayed,true);
+    assert.equal((await client.query("select count(*)::int n from payments where ref_id=907")).rows[0].n,0);
+    const release=await aging(client,1,"2026-12-24");
+    assert.equal(release.reconciled,true,JSON.stringify(release.issues));assert.equal(release.balanced,true);
+    assert.equal(release.rows.find(x=>x.invoiceId===907).outstanding,"100.00");
+    assert.equal(release.unrecognizedInvoiceAmount,"0.00");
+    assert.equal(release.totalOutstanding,"170.00");assert.equal(release.glAr,"170.00");
+    console.log("CP021_PAIRED_UNPAID_INVOICE_OWNER_AR_GL_ROLLBACK_RELEASE_GATE_PASS portal="+expectedPortal);
+
 
     await client.query("ROLLBACK");
     // Same real period guard on two separate PostgreSQL connections;

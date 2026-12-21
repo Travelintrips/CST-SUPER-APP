@@ -3,8 +3,8 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { resolveFinanceProjectConfigWithClient } from "./financeProjectConfigResolver.js";
 import { getCustomerPortalFinanceMode } from "./financeBoundary.js";
 import { approveCustomerPortalSettlementEvidence,settleCustomerPortalPayment,type CustomerPortalSettlementInput } from "./customerPortalSettlementAdapter.js";
-import { processCustomerPortalFinance } from "./customerPortalFinanceConsumer.js";
-import { postCustomerPortalRefundAtomic,postCustomerPortalCreditNoteAtomic,postCustomerPortalInvoiceReversalAtomic,postCustomerPortalFeeCorrectionAtomic,type AtomicPostingClient } from "./accounting.js";
+import { processCustomerPortalFinance, validateManualPaymentProvenance } from "./customerPortalFinanceConsumer.js";
+import { postCustomerPortalSalesInvoiceAtomic,postCustomerPortalRefundAtomic,postCustomerPortalCreditNoteAtomic,postCustomerPortalInvoiceReversalAtomic,postCustomerPortalFeeCorrectionAtomic,type AtomicPostingClient } from "./accounting.js";
 import { loadCustomerPortalNetTotals } from "./customerPortalNetTotals.js";
 import { reconcileCustomerPortalAr,validateCustomerPortalAr,customerPortalCents,customerPortalDecimal,customerPortalArStatus } from "./customerPortalArContract.js";
 
@@ -62,9 +62,11 @@ async function lockInput(client:Client,paymentId:number){
      doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status)||
      payment.ref_kind!=="sales"||payment.ref_id!==doc.id||payment.status!=="paid"||Number(payment.amount)!==Number(e.amount))
      invalid("invoice or payment identity invalid");
+  validateManualPaymentProvenance(e,payment);
   const date=new Date(e.paid_at).toISOString().slice(0,10);
   const config=await resolveFinanceProjectConfigWithClient(client,{projectCode:"customer_portal",companyId:1,
     paymentMethod:e.payment_method,providerCode:e.payment_provider,effectiveDate:date});
+  if(config.taxRuleId!==Number(e.tax_rule_id)||config.taxRate!==Number(e.tax_rate)||Number(doc.tax_amount)!==Number(e.tax_amount)||e.tax_treatment!=="exclusive")invalid("event tax snapshot mismatch");
   const input:CustomerPortalSettlementInput={paymentId,companyId:1,providerCode:e.payment_provider,
     providerReference:e.provider_reference,settlementDate:date,grossAmount:Number(e.amount),config};
   return {input,doc,payment,processing:processing.rows[0]};
@@ -259,4 +261,40 @@ export async function correctCustomerPortalFee(client:Client,c:OwnerContext,entr
   const result=await postCustomerPortalFeeCorrectionAtomic(drizzle(client) as unknown as AtomicPostingClient,
     {companyId:1,entryId,targetAccountId,date:correctionDate,actor:c.userId,reason:reason.trim()});
   return {status:"corrected",...result};
+}
+
+// CP-021: recognize issued invoices independent of settlement, using the same
+// persisted Owner boundary and strict canonical posting transaction.
+export async function recognizeCustomerPortalInvoice(client:Client,c:OwnerContext,invoiceId:number){
+  await verifyCustomerPortalOwner(client,c);
+  if(!int(invoiceId))invalid("invoice id invalid");
+  const r=await client.query(`SELECT e.*,d.customer_name,
+    e.company_id=d.company_id AND e.customer_id=d.customer_id AND e.doc_number=d.doc_number
+    AND e.invoice_number=d.invoice_number AND e.invoice_date=d.invoice_date AND e.due_date=d.due_date
+    AND e.net_amount=d.total_amount AND e.tax_amount=d.tax_amount AND e.gross_amount=d.grand_total
+    AND e.tax_rule_id=d.tax_rate_id AND e.tax_treatment=d.tax_treatment::text AND e.product_scope=d.product_scope::text
+    AND e.service_scope IS NOT DISTINCT FROM (SELECT min(l.service_scope::text) FROM sales_document_lines l WHERE l.document_id=d.id) AS exact
+    FROM sales_documents d JOIN customer_portal_invoice_finance_events e ON e.sales_document_id=d.id
+    WHERE d.id=$1 AND d.company_id=1 AND e.company_id=1 AND d.invoice_status='invoiced'
+    AND d.status in ('confirmed','done','completed') FOR UPDATE OF d FOR SHARE OF e`,[invoiceId]);
+  const e=r.rows[0];
+  if(r.rows.length!==1||e.exact!==true||e.correlation_id!==`customer_portal:invoice:${invoiceId}:issued`||e.currency!=="IDR"||e.tax_treatment!=="exclusive")invalid("issued invoice snapshot mismatch");
+  const invoiceDate=new Date(e.invoice_date).toISOString().slice(0,10);
+  const config=await resolveFinanceProjectConfigWithClient(client,{projectCode:"customer_portal",companyId:1,paymentMethod:"portal_manual",providerCode:"portal_manual",effectiveDate:invoiceDate});
+  if(config.taxRuleId!==Number(e.tax_rule_id)||config.taxRate!==Number(e.tax_rate))invalid("issued invoice tax configuration mismatch");
+  let revenueAccountId=config.accountIds.REVENUE;
+  if(e.product_scope==="jasa"){
+    if(!String(e.service_scope??"").trim())invalid("missing service scope");
+    const mapping=await client.query(`SELECT coa_id FROM finance_project_coa_mappings WHERE finance_project_config_id=$2 AND account_role='REVENUE' AND product_scope='jasa' AND service_scope=$1 AND is_active`,[String(e.service_scope).trim().toLowerCase(),config.configId]);
+    if(mapping.rows.length!==1)invalid("ambiguous service mapping");
+    revenueAccountId=Number(mapping.rows[0].coa_id);
+  }
+  if(!revenueAccountId||!config.accountIds.TAX_OUTPUT)invalid("invoice COA missing");
+  const prior=await client.query("SELECT id FROM accounting_entries WHERE source='sales_invoice' AND source_id=$1 AND company_id=1 AND source_module='customer_portal' AND status='posted'",[invoiceId]);
+  const journalEntryId=await postCustomerPortalSalesInvoiceAtomic(drizzle(client) as unknown as AtomicPostingClient,{
+    salesDocId:invoiceId,docNumber:e.doc_number,customerName:String(e.customer_name??"Customer Portal"),
+    netAmount:Number(e.net_amount),taxAmount:Number(e.tax_amount),grandTotal:Number(e.gross_amount),invoiceDate,
+    revenueAccountId,taxAccountId:config.accountIds.TAX_OUTPUT,companyId:1
+  });
+  return {status:"posted",journalEntryId,replayed:prior.rows.length===1};
 }

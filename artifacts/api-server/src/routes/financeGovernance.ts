@@ -7,7 +7,7 @@ import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
-import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee } from "../lib/customerPortalFinanceOwner.js";
+import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee,recognizeCustomerPortalInvoice } from "../lib/customerPortalFinanceOwner.js";
 import { sql } from "drizzle-orm";
 import { customerPortalAgingAndGl } from "../lib/customerPortalFinanceReport.js";
 import { logger } from "../lib/logger.js";
@@ -119,6 +119,24 @@ router.post("/customer-portal/credit-note",requireFinanceApproveRole,async(req:R
     await client.query("ROLLBACK");
     const msg=error instanceof Error?error.message:"";
     return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019D_CREDIT_NOTE_REJECTED"});
+  }finally{client.release()}
+});
+
+router.post("/customer-portal/recognize-invoice",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {invoiceId}=req.body??{};
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await recognizeCustomerPortalInvoice(client,context,invoiceId);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP021_INVOICE_RECOGNITION_REJECTED"});
   }finally{client.release()}
 });
 

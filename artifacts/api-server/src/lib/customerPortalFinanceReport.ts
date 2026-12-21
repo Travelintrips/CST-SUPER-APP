@@ -111,6 +111,25 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
     LEFT JOIN customer_portal_settlement_batches b ON b.id=i.settlement_id AND b.company_id=$1 AND b.status='reconciled' AND b.settlement_date<=$2::date
     WHERE e.company_id=$1 AND e.source_project='customer_portal' AND e.event_type='payment_confirmed' AND e.paid_at::date<=$2::date AND (b.id IS NULL OR NOT EXISTS(SELECT 1 FROM accounting_entries j WHERE j.id=b.settlement_journal_id AND j.company_id=$1 AND j.source='sales_payment' AND j.source_id=e.source_payment_id AND j.source_module='customer_portal' AND j.status='posted' AND j.date<=$2::date))`,[companyId,asOf]);
   for(const p of pending.rows)issues.push("UNSETTLED_PAYMENT:"+p.source_payment_id);
+  const issuanceInstalled=(await client.query("SELECT to_regclass('customer_portal_invoice_finance_events') IS NOT NULL AS installed")).rows[0]?.installed===true;
+  let unrecognized=0n;
+  if(!issuanceInstalled)issues.push("INVOICE_EVENT_SCHEMA_MISSING");
+  else {
+    const issued=await client.query(`SELECT x.sales_document_id,x.gross_amount::text,
+      (d.id IS NOT NULL AND d.company_id=x.company_id AND d.customer_id=x.customer_id AND d.doc_number=x.doc_number
+       AND d.invoice_number=x.invoice_number AND d.invoice_date=x.invoice_date AND d.due_date=x.due_date
+       AND d.total_amount=x.net_amount AND d.tax_amount=x.tax_amount AND d.grand_total=x.gross_amount
+       AND d.tax_rate_id=x.tax_rule_id AND d.tax_treatment::text=x.tax_treatment AND d.product_scope::text=x.product_scope) AS exact,
+      EXISTS(SELECT 1 FROM accounting_entries j WHERE j.company_id=x.company_id AND j.source='sales_invoice' AND j.source_id=x.sales_document_id
+       AND j.source_module='customer_portal' AND j.source_event_id='customer_portal:invoice:'||x.sales_document_id AND j.status='posted' AND j.date=x.invoice_date
+       AND j.date<=$2::date) AS posted
+      FROM customer_portal_invoice_finance_events x LEFT JOIN sales_documents d ON d.id=x.sales_document_id
+      WHERE x.company_id=$1 AND x.invoice_date<=$2::date`,[companyId,asOf]);
+    for(const x of issued.rows){
+      if(x.exact!==true)issues.push("INVOICE_EVENT_MISMATCH:"+x.sales_document_id);
+      if(!x.posted){issues.push("UNPOSTED_INVOICE:"+x.sales_document_id);unrecognized+=signed(x.gross_amount);}
+    }
+  }
   if(total!==ledgerAr||ledgerAr!==arGl||debit!==credit)issues.push("AR_GL_TOTAL_MISMATCH");
   // Current snapshot comparison is separate from historical aging and never
   // rewrites AR from today's status into an older reporting date.
@@ -123,6 +142,6 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
     }
   }
   return {companyId,asOf,scope:"customer_portal",rows,buckets:Object.fromEntries(Object.entries(buckets).map(([k,v])=>[k,decimal(v)])),accounts:accounts.rows,
-    totalOutstanding:decimal(total),glAr:decimal(ledgerAr),totalDebit:decimal(debit),totalCredit:decimal(credit),balanced:debit===credit,
+    issuanceEventSchemaInstalled:issuanceInstalled,unrecognizedInvoiceAmount:decimal(unrecognized),totalOutstanding:decimal(total),glAr:decimal(ledgerAr),totalDebit:decimal(debit),totalCredit:decimal(credit),balanced:debit===credit,
     reconciled:issues.length===0,issues};
 }

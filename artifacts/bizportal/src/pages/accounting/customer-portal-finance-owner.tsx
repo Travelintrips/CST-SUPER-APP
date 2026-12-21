@@ -1,6 +1,6 @@
 import React, {useState,useRef} from "react";
 
-type Action="reconcile"|"refund-reconcile"|"credit-note"|"cancel-invoice"|"correct-fee"|"aging-gl";
+type Action="recognize-invoice"|"reconcile"|"refund-reconcile"|"credit-note"|"cancel-invoice"|"correct-fee"|"aging-gl";
 type Fields={paymentId:string;mutationId:string;invoiceId:string;reference:string;amount:string;creditDate:string;reason:string;entryId:string;targetAccountId:string};
 const empty:Fields={paymentId:"",mutationId:"",invoiceId:"",reference:"",amount:"",creditDate:"",reason:"",entryId:"",targetAccountId:""};
 const validId=(v:string)=>/^\d+$/.test(v)&&Number.isSafeInteger(Number(v))&&Number(v)>0;
@@ -8,6 +8,7 @@ const validAmount=(v:string)=>/^\d{1,12}(?:\.\d{1,2})?$/.test(v)&&Number(v)>0;
 const validRef=(v:string)=>/^[A-Za-z0-9_-]{4,160}$/.test(v);
 export function ownerRequest(action:Action,fields:Fields,companyId:number){
   if(companyId!==1)throw Error("Perusahaan tidak diizinkan");
+  if(action==="recognize-invoice"){if(!validId(fields.invoiceId))throw Error("ID invoice wajib valid.");return {invoiceId:Number(fields.invoiceId)};}
   if(action==="aging-gl"){
     if(!/^\d{4}-\d{2}-\d{2}$/.test(fields.creditDate))throw Error("Tanggal laporan wajib valid.");
     return {asOf:fields.creditDate};
@@ -36,7 +37,7 @@ export async function callOwner(action:Action|"capability",body:object,companyId
   const data=await response.json();
   if(action==="capability"){if(data.eligible!==true)throw Error("Akses belum terverifikasi.");}
   else if(action==="aging-gl"){if(data.scope!=="customer_portal"||data.companyId!==1||typeof data.reconciled!=="boolean"||!Array.isArray(data.rows)||!Array.isArray(data.issues))throw Error("Respons laporan tidak terverifikasi.");}
-  else if(!Number.isSafeInteger(data.journalEntryId)||data.journalEntryId<=0||data.status!==({reconcile:"posted","refund-reconcile":"refunded","credit-note":"credited","cancel-invoice":"cancelled","correct-fee":"corrected"}[action]))throw Error("Respons jurnal tidak terverifikasi.");
+  else if(!Number.isSafeInteger(data.journalEntryId)||data.journalEntryId<=0||data.status!==({"recognize-invoice":"posted",reconcile:"posted","refund-reconcile":"refunded","credit-note":"credited","cancel-invoice":"cancelled","correct-fee":"corrected"}[action]))throw Error("Respons jurnal tidak terverifikasi.");
   return data;
 }
 export default function CustomerPortalFinanceOwner({companyId}:{companyId:number}){
@@ -60,14 +61,14 @@ export default function CustomerPortalFinanceOwner({companyId}:{companyId:number
     <form onSubmit={submit} className="space-y-3">
       <fieldset disabled={!eligible||busy} className="grid gap-3">
         <label className="grid gap-1 text-sm">Tindakan<select className="border rounded px-2 py-1 bg-background" value={action} onChange={e=>{setAction(e.target.value as Action);setFields(empty);setConfirmed(false);setMessage("");setReport(null)}}>
-          <option value="reconcile">Rekonsiliasi pembayaran</option><option value="refund-reconcile">Rekonsiliasi refund parsial/penuh</option><option value="credit-note">Credit note</option><option value="cancel-invoice">Batalkan invoice belum dibayar</option><option value="correct-fee">Koreksi klasifikasi biaya provider</option><option value="aging-gl">AR Aging dan GL</option>
+          <option value="recognize-invoice">Posting invoice terbit (AR/GL)</option><option value="reconcile">Rekonsiliasi pembayaran</option><option value="refund-reconcile">Rekonsiliasi refund parsial/penuh</option><option value="credit-note">Credit note</option><option value="cancel-invoice">Batalkan invoice belum dibayar</option><option value="correct-fee">Koreksi klasifikasi biaya provider</option><option value="aging-gl">AR Aging dan GL</option>
         </select></label>
-        {action==="aging-gl"?field("creditDate","Tanggal laporan","date"):action==="cancel-invoice"?<>{field("invoiceId","ID invoice")}{field("creditDate","Tanggal reversal","date")}{field("reason","Alasan")}</>:action==="correct-fee"?<>{field("entryId","ID jurnal settlement")}{field("targetAccountId","ID akun expense tujuan")}{field("creditDate","Tanggal koreksi","date")}{field("reason","Alasan")}</>:action==="credit-note"?<>{field("invoiceId","ID invoice")}{field("reference","Referensi credit note")}{field("amount","Nominal (IDR)")}{field("creditDate","Tanggal credit note","date")}{field("reason","Alasan")}</>:<>{field("paymentId","ID pembayaran")}{field("mutationId","ID mutasi bank")}{action==="refund-reconcile"&&<>{field("reference","Referensi refund")}{field("amount","Nominal refund (IDR)")}</>}</>}
+        {action==="recognize-invoice"?field("invoiceId","ID invoice"):action==="aging-gl"?field("creditDate","Tanggal laporan","date"):action==="cancel-invoice"?<>{field("invoiceId","ID invoice")}{field("creditDate","Tanggal reversal","date")}{field("reason","Alasan")}</>:action==="correct-fee"?<>{field("entryId","ID jurnal settlement")}{field("targetAccountId","ID akun expense tujuan")}{field("creditDate","Tanggal koreksi","date")}{field("reason","Alasan")}</>:action==="credit-note"?<>{field("invoiceId","ID invoice")}{field("reference","Referensi credit note")}{field("amount","Nominal (IDR)")}{field("creditDate","Tanggal credit note","date")}{field("reason","Alasan")}</>:<>{field("paymentId","ID pembayaran")}{field("mutationId","ID mutasi bank")}{action==="refund-reconcile"&&<>{field("reference","Referensi refund")}{field("amount","Nominal refund (IDR)")}</>}</>}
         {action!=="aging-gl"&&<label className="text-sm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> Saya telah memeriksa bukti dan menyetujui pencatatan jurnal.</label>}
         <button className="bg-primary text-primary-foreground rounded px-3 py-2" type="submit" disabled={(action!=="aging-gl"&&!confirmed)||busy}>{action==="aging-gl"?"Tampilkan laporan":"Konfirmasi tindakan"}</button>
       </fieldset>
     </form>
-    {report&&<div className="space-y-2 overflow-auto"><p role="status">{report.reconciled?"AR/GL sesuai":"Perlu rekonsiliasi — jangan gunakan sebagai laporan final"}</p><p>Piutang: IDR {report.totalOutstanding} · GL AR: IDR {report.glAr}</p><p>Total debit: {report.totalDebit} · Total kredit: {report.totalCredit}</p><table className="text-sm w-full"><thead><tr><th>Invoice</th><th>Jatuh tempo</th><th>Bucket</th><th>Piutang (IDR)</th><th>GL AR</th></tr></thead><tbody>{report.rows.map((x:any)=><tr key={x.invoiceId}><td>{x.number}</td><td>{x.dueDate??"–"}</td><td>{x.bucket}</td><td>{x.outstanding}</td><td>{x.glAr}</td></tr>)}</tbody></table>{report.issues.map((issue:string,i:number)=><p key={i} className="text-red-700 text-sm">{issue}</p>)}</div>}
+    {report&&<div className="space-y-2 overflow-auto"><p role="status">{report.reconciled?"AR/GL sesuai":"Perlu rekonsiliasi — jangan gunakan sebagai laporan final"}</p><p>Piutang: IDR {report.totalOutstanding} · GL AR: IDR {report.glAr}</p><p>Invoice belum diposting: IDR {report.unrecognizedInvoiceAmount??"—"}</p><p>Total debit: {report.totalDebit} · Total kredit: {report.totalCredit}</p><table className="text-sm w-full"><thead><tr><th>Invoice</th><th>Jatuh tempo</th><th>Bucket</th><th>Piutang (IDR)</th><th>GL AR</th></tr></thead><tbody>{report.rows.map((x:any)=><tr key={x.invoiceId}><td>{x.number}</td><td>{x.dueDate??"–"}</td><td>{x.bucket}</td><td>{x.outstanding}</td><td>{x.glAr}</td></tr>)}</tbody></table>{report.issues.map((issue:string,i:number)=><p key={i} className="text-red-700 text-sm">{issue}</p>)}</div>}
     {message&&<p role="status" className="text-sm">{message}</p>}
   </section>;
 }
