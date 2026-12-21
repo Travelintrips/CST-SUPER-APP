@@ -1,4 +1,4 @@
-name: CP-025 recovery manifest restore rehearsal and isolated finance release gate
+name: CP-026 DEV catalog configuration preflight and isolated finance release gate
 on:
   pull_request:
     branches: [main]
@@ -11,6 +11,7 @@ on:
       - 'lib/db/migrations/cp023-*'
       - 'artifacts/api-server/scripts/cp023-*'
       - 'artifacts/api-server/scripts/cp025-*'
+      - 'artifacts/api-server/scripts/cp026-*'
       - 'artifacts/api-server/scripts/cp022-*'
       - 'artifacts/api-server/src/routes/financeGovernance.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
@@ -72,6 +73,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
         run: node --test artifacts/api-server/scripts/cp022-migration.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP026 read-only catalog and configuration preflight on isolated schema
+        run: node --test artifacts/api-server/scripts/cp026-dev-preflight.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP023 quarantine CP024 evidence triage and exact rollback in disposable PostgreSQL

@@ -7,6 +7,7 @@ import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
+import { inspectCustomerPortalDevSchema,assessCustomerPortalDevConfig } from "../lib/customerPortalDevPreflight.js";
 import { prepareCustomerPortalLegacyRecovery,verifyCustomerPortalLegacyRecoverySnapshot } from "../lib/customerPortalLegacyRecovery.js";
 import { triageCustomerPortalLegacySettlements } from "../lib/customerPortalLegacyTriage.js";
 import { auditCustomerPortalLegacySettlements,quarantineCustomerPortalLegacyGroup } from "../lib/customerPortalLegacyRepair.js";
@@ -198,6 +199,22 @@ router.post("/customer-portal/legacy-settlement-triage",requireFinanceApproveRol
   }finally{client.release()}
 });
 // CP025 plan/revalidation is read-only. It cannot approve or execute correction.
+// CP026 read-only catalog/config preflight. No deployment or approval capability.
+router.post("/customer-portal/dev-release-preflight",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP026_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const schema=await inspectCustomerPortalDevSchema(client,context.companyId);
+    const config=assessCustomerPortalDevConfig(process.env,process.env.CUSTOMER_PORTAL_EXPECTED_DEV_PROJECT_REF??"");
+    await client.query("ROLLBACK");
+    return res.json({schema,config,release:"HOLD",approvalAllowed:false,deploymentAllowed:false});
+  }catch(error){await client.query("ROLLBACK");const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");return res.status(auth?403:409).json({code:"CP026_REVIEW_REQUIRED"});}
+  finally{client.release()}
+});
 router.post("/customer-portal/legacy-recovery-plan",requireFinanceApproveRole,async(req:Request,res:Response)=>{
   if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP025_DISABLED"});
   const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
