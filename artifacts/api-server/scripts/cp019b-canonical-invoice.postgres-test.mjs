@@ -80,38 +80,51 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       return Object.values(getTableColumns(table)).map(column=>{
         const name='"'+column.name+'"';
         if(column.name==="id")return name+" serial primary key";
-        const type=column.enumValues?.length?"text":column.getSQLType();
+        const type=table===accountingEntriesTable&&column.name==="source"?"pg_temp.accounting_entry_source":table===accountingEntriesTable&&column.name==="status"?"pg_temp.accounting_entry_status":column.enumValues?.length?"text":column.getSQLType();
         return name+" "+type;
       }).join(",");
     }
     await client.query(`
+      CREATE TEMP TABLE cp022_fixture_anchor(id int);
+      CREATE TYPE pg_temp.accounting_entry_source AS ENUM ('manual','sales_invoice','purchase_bill','sales_payment','purchase_payment','pos_sale','ecommerce_order','stock_received','manual_payment','reversal','cogs_delivery','sport_center_refund','sport_center_membership','sport_center_booking_refund','sport_center_operational_expense','purchase_return','sales_return','opname_adjust','damage_adjust','grn_receipt','sport_center_booking','sport_center_booking_reversal','logistic_vendor_cost','bank_mutation_import','closing_entry','payroll','tenant_rent_payment','tenant_sc_payment','fleet_cash_payment','logistics_payment','trading_payment','travel_payment','hrd_salary_payment','tenant_rent_reversal','other_income','kasbon','sport_center_ppn_correction','sport_center_amount_correction','bank_reconciliation','bank_reconciliation_void','fund_transfer','sport_center_qris_mdr','sport_center_payment','historical_duplicate_reversal','operational_expense','sport_center_invoice');
+      CREATE TYPE pg_temp.accounting_entry_status AS ENUM ('draft','posted','pending_approval','approved','rejected','voided');
+      CREATE TYPE pg_temp.payment_provider AS ENUM ('paylabs');
+      CREATE TYPE pg_temp.payment_ref_kind AS ENUM ('sales','purchase','logistic','trucking');
+      CREATE TYPE pg_temp.payment_status AS ENUM ('pending','paid','expired','cancelled','failed');
+      CREATE TYPE pg_temp.sales_doc_status AS ENUM ('draft','sent','confirmed','done','cancelled');
+      CREATE TYPE pg_temp.sales_invoice_status AS ENUM ('none','to_invoice','invoiced');
       CREATE TEMP TABLE chart_of_accounts(id int primary key,company_id int,type text,is_active boolean,is_postable boolean,is_header boolean,status text);
       CREATE TEMP TABLE accounting_journals(id int primary key,company_id int,is_active boolean,type text);
       CREATE TEMP TABLE accounting_settings(company_id int,ar_account_id int,sales_journal_id int,bank_journal_id int);
       CREATE TEMP TABLE financial_periods(company_id int,year int,month int,is_closed boolean,override_allowed boolean);
       CREATE TEMP TABLE journal_sequences(journal_prefix text,company_id int,year int,next_seq int,primary key(journal_prefix,company_id,year));
-      CREATE TEMP TABLE accounting_entries(${createColumns(accountingEntriesTable)},checksum_hash text,unique(entry_number),unique(source,source_id));
+      CREATE TEMP TABLE accounting_entries(${createColumns(accountingEntriesTable)},checksum_hash text,unique(entry_number));
+      CREATE UNIQUE INDEX fixture_company_source_id ON accounting_entries(company_id,source,source_id) WHERE source<>'manual' AND source_id IS NOT NULL;
+      CREATE UNIQUE INDEX fixture_company_source_ref ON accounting_entries(company_id,source,ref) WHERE status IN ('posted','pending_approval','approved');
+      CREATE FUNCTION pg_temp.cp022_fixture_posted_entry_guard() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF OLD.status='posted' THEN RAISE EXCEPTION 'CP022_FIXTURE_POSTED_ENTRY_UPDATE_DENIED'; END IF; RETURN NEW; END $f$;
+      CREATE TRIGGER zz_cp022_fixture_posted_entry_guard BEFORE UPDATE ON accounting_entries FOR EACH ROW EXECUTE FUNCTION pg_temp.cp022_fixture_posted_entry_guard();
       CREATE TEMP TABLE accounting_entry_lines(${createColumns(accountingEntryLinesTable)},foreign key(entry_id) references accounting_entries(id));
       CREATE TEMP TABLE ledger_events(company_id int,event_type text,period text,entry_id int references accounting_entries(id),actor text,payload jsonb);
       INSERT INTO chart_of_accounts VALUES(11,1,'asset',true,true,false,'ACTIVE'),(12,1,'revenue',true,true,false,'ACTIVE'),(13,1,'liability',true,true,false,'ACTIVE'),(14,2,'revenue',true,true,false,'ACTIVE');
       INSERT INTO chart_of_accounts VALUES(15,1,'asset',true,true,false,'ACTIVE'),(16,1,'expense',true,true,false,'ACTIVE');
       INSERT INTO accounting_journals VALUES(21,1,true,'sales'),(22,1,true,'bank');
       INSERT INTO accounting_settings VALUES(1,11,21,22);
-      CREATE TEMP TABLE sales_documents(id int primary key,company_id int,doc_number text,amount_paid numeric,status text);
-      CREATE TEMP TABLE payments(id int primary key,company_id int,ref_kind text,ref_id int,status text,amount numeric);
+      CREATE TEMP TABLE sales_documents(id int primary key,company_id int,doc_number text,amount_paid numeric,status pg_temp.sales_doc_status);
+      CREATE TEMP TABLE payments(id int primary key,company_id int,ref_kind pg_temp.payment_ref_kind,ref_id int,status pg_temp.payment_status,amount numeric);
       CREATE TEMP TABLE customer_payment_finance_events(source_payment_id int,company_id int,source_project text,event_type text,payment_provider text,provider_reference text,amount numeric,currency text);
-      CREATE TEMP TABLE customer_finance_processing(id serial primary key,source_project text,source_payment_id int,event_type text,status text,last_error text,available_at timestamptz,locked_at timestamptz,updated_at timestamptz);
+      CREATE TEMP TABLE customer_finance_processing(id bigserial primary key,source_project text,source_payment_id int,event_type text,status text,last_error text,available_at timestamptz,locked_at timestamptz,updated_at timestamptz);
       INSERT INTO customer_finance_processing(source_project,source_payment_id,event_type,status,last_error) VALUES
         ('customer_portal',301,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: unique approved independent bank mutation required'),
         ('customer_portal',302,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: AR balance requires reconciliation'),
         ('other_project',301,'payment_confirmed','manual_review','CUSTOMER_PORTAL_MANUAL_REVIEW: unique approved independent bank mutation required');
       CREATE TEMP TABLE bank_mutation_import_batches(id int primary key,company_id int);
       CREATE TEMP TABLE bank_mutation_imports(id int primary key,import_batch_id int,transaction_date date,unique_key text,description text,credit numeric,debit numeric,bank_account_id int,journal_entry_id int,status text,linked_transaction_type text,linked_transaction_id int,reconciliation_status text);
-      CREATE TEMP TABLE bank_mutations(id int primary key,company_id int,bank_account_id int,transaction_date date,credit_amount numeric,debit_amount numeric,amount numeric,direction text,mutation_key text,source text,import_batch_id int,import_row_id int,status text,journal_entry_id int,accounting_posted boolean,linked_transaction_type text,linked_transaction_id int,reconciliation_status text,approved_by text,approved_at timestamptz,updated_at timestamptz);
-      CREATE TEMP TABLE bank_reconciliation_matches(id serial primary key,mutation_id int,candidate_type text,candidate_source text,candidate_id int,status text,amount_match boolean,order_id_match boolean,match_reason text);
+      CREATE TEMP TABLE bank_mutations(id int primary key,company_id int,bank_account_id text,transaction_date text,credit_amount numeric,debit_amount numeric,amount numeric,direction text,mutation_key text,source text,import_batch_id int,import_row_id int,status text,journal_entry_id int,accounting_posted boolean,linked_transaction_type text,linked_transaction_id int,reconciliation_status text,approved_by text,approved_at timestamptz,updated_at timestamptz);
+      CREATE TEMP TABLE bank_reconciliation_matches(id serial primary key,mutation_id int,candidate_type text,candidate_source text,candidate_id text,status text,amount_match boolean,order_id_match boolean,match_reason text);
       CREATE TEMP TABLE bank_reconciliation_audit(id serial primary key,mutation_id int,action text,actor text,meta jsonb);
-      CREATE TEMP TABLE customer_portal_settlement_batches(id serial primary key,company_id int,provider_code text,bank_account_id text,settlement_date date,gross_amount numeric,mdr_amount numeric,fixed_fee_amount numeric,fee_tax_amount numeric,net_amount numeric,status text,settlement_journal_id int,canonical_bank_mutation_id int unique,canonical_key text unique);
-      CREATE TEMP TABLE customer_portal_settlement_items(id serial primary key,settlement_id int references customer_portal_settlement_batches(id),payment_id int unique,gross_amount numeric,status text default 'active');
+      CREATE TEMP TABLE customer_portal_settlement_batches(id bigserial primary key,company_id int,provider_code text,bank_account_id text,settlement_date date,gross_amount numeric,mdr_amount numeric,fixed_fee_amount numeric,fee_tax_amount numeric,net_amount numeric,status text,settlement_journal_id int,canonical_bank_mutation_id int,canonical_key text unique,cp022_admitted boolean not null default false);
+      CREATE UNIQUE INDEX fixture_cp022_admitted_bank ON customer_portal_settlement_batches(canonical_bank_mutation_id) WHERE cp022_admitted;
+      CREATE TEMP TABLE customer_portal_settlement_items(id bigserial primary key,settlement_id bigint references customer_portal_settlement_batches(id),payment_id int unique,gross_amount numeric,status text default 'active');
       INSERT INTO sales_documents VALUES(901,1,'CP019B-FIXTURE',0,'cancelled'),(903,1,'CP019B-PAID',100,'cancelled');
       INSERT INTO payments VALUES(301,1,'sales',903,'paid',40),(302,1,'sales',903,'paid',60),(303,1,'sales',903,'paid',40),(304,1,'sales',901,'pending',10);
       INSERT INTO customer_payment_finance_events VALUES(301,1,'customer_portal','payment_confirmed','fixture','PAYREF-301',40,'IDR'),(302,1,'customer_portal','payment_confirmed','fixture','PAYREF-302',60,'IDR'),(303,1,'customer_portal','payment_confirmed','fixture','PAYREF-303',40,'IDR');
@@ -141,6 +154,8 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(await withCustomerPortalFinanceSavepoint(client,()=>post(qc,args)),id);
     assert.equal(await count("accounting_entries"),1);
     assert.equal(await count("ledger_events"),1);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("UPDATE accounting_entries SET checksum_hash='forbidden' WHERE id=$1",[id])),/CP022_FIXTURE_POSTED_ENTRY_UPDATE_DENIED/);
+    console.log("CP022_EXISTING_POSTED_UPDATE_GUARD_CHECKSUM_BEFORE_FINAL_STATUS_PASS");
     assert.deepEqual((await client.query("select account_id,debit::text,credit::text from accounting_entry_lines order by account_id")).rows,[
       {account_id:11,debit:"100.00",credit:"0.00"},
       {account_id:12,debit:"0.00",credit:"90.00"},
@@ -214,13 +229,13 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await client.query(`
       CREATE TYPE pg_temp.sales_payment_status AS ENUM ('unpaid','partial','paid');
       ALTER TABLE sales_documents ADD COLUMN payment_status pg_temp.sales_payment_status DEFAULT 'unpaid',
-        ADD COLUMN invoice_status text DEFAULT 'invoiced',ADD COLUMN total_amount numeric DEFAULT 90,
+        ADD COLUMN invoice_status pg_temp.sales_invoice_status DEFAULT 'invoiced',ADD COLUMN total_amount numeric DEFAULT 90,
         ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN grand_total numeric DEFAULT 100,
         ADD COLUMN customer_name text DEFAULT 'CP019C fixture',ADD COLUMN invoice_date date DEFAULT '2026-12-21',
         ADD COLUMN updated_at timestamptz,ADD COLUMN customer_id int DEFAULT 42,ADD COLUMN product_scope text DEFAULT 'goods',
         ADD COLUMN tax_rate_id int DEFAULT 44,ADD COLUMN tax_treatment text DEFAULT 'exclusive';
-      ALTER TABLE payments ADD COLUMN provider text,ADD COLUMN provider_order_id text,ADD COLUMN provider_merchant_trade_no text,
-        ADD COLUMN payment_method text,ADD COLUMN payment_url text,ADD COLUMN raw jsonb,ADD COLUMN paid_at timestamptz;
+      ALTER TABLE payments ADD COLUMN provider pg_temp.payment_provider,ADD COLUMN provider_order_id text,ADD COLUMN provider_merchant_trade_no text,
+        ADD COLUMN payment_method text,ADD COLUMN payment_url text,ADD COLUMN raw jsonb,ADD COLUMN paid_at timestamp;
       CREATE TEMP TABLE tax_rules(id int primary key,company_id int,tax_rate numeric);
       INSERT INTO tax_rules VALUES(44,1,.1);
       CREATE TEMP TABLE sales_document_lines(document_id int,service_scope text);
@@ -231,9 +246,9 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         ADD COLUMN payment_method text DEFAULT 'qris',ADD COLUMN paid_at timestamptz DEFAULT '2026-12-21T00:00:00Z',
         ADD COLUMN correlation_id text,ADD COLUMN product_scope text DEFAULT 'goods',ADD COLUMN service_scope text,
         ADD COLUMN tax_rule_id int DEFAULT 44,ADD COLUMN tax_rate numeric DEFAULT .1,ADD COLUMN tax_treatment text DEFAULT 'exclusive',
-        ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN id serial,ADD COLUMN customer_id int,ADD COLUMN confirmed_at timestamptz,
+        ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN id bigserial,ADD COLUMN customer_id int,ADD COLUMN confirmed_at timestamptz,
         ADD COLUMN schema_version int,ADD UNIQUE(source_project,source_payment_id,event_type);
-      CREATE TEMP TABLE users(id text primary key,role text,company_id int);
+      CREATE TEMP TABLE users(id text primary key,role text,company_id int,is_active boolean not null default true);
       CREATE TEMP TABLE sessions(sid text primary key,sess jsonb,expire timestamptz);
       CREATE TEMP TABLE user_allowed_companies(user_id text,company_id int);
       INSERT INTO users VALUES('owner-fixture','admin',1),('other-admin','admin',1),('wrong-company','admin',2);
@@ -278,6 +293,11 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       .replace(/public\.(?=(?:customer_portal_payment_refunds|customer_portal_credit_notes|payments|sales_documents|bank_mutations|accounting_entries|bank_mutation_imports|bank_reconciliation_matches|cp019c_protect_))/g,"pg_temp.")
       .replaceAll("'pg_temp.payments'","'public.payments'");
     await client.query(ddl);
+    const cp021ddl=await readFile(resolve(repo,"lib/db/migrations/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
+    const pairedDdl=await readFile(resolve(portalDir,"docs/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
+    assert.equal(cp021ddl,pairedDdl,"paired migration must be identical");
+    await client.query(cp021ddl.replaceAll("public.","pg_temp."));
+    await client.query("ALTER TABLE customer_portal_payment_refunds FORCE ROW LEVEL SECURITY; ALTER TABLE customer_portal_credit_notes FORCE ROW LEVEL SECURITY");
     const context={userId:"owner-fixture",sessionId:"owner-session",internal:true,companyId:1,origin:"https://fixture.invalid"};
     // Synthetic env only; never read real connection/env secrets.
     process.env.APP_ENV="development";
@@ -289,6 +309,9 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
     process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS="enabled";
     assert.equal(enabled(),true);
+    await client.query("UPDATE users SET is_active=false WHERE id='owner-fixture'");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
+    await client.query("UPDATE users SET is_active=true WHERE id='owner-fixture'");
     // Exact source producer from pinned Portal commit runs on the same transaction.
     // Only fixture schema qualifiers are redirected; no production DB, provider,
     // notifications or worker. Existing Portal CI separately tests full HTTP/handlers.
@@ -316,6 +339,11 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
     await client.query("delete from user_allowed_companies where user_id='owner-fixture'");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,206)),/independent bank statement/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await client.query("INSERT INTO customer_portal_settlement_batches(company_id,provider_code,bank_account_id,settlement_date,gross_amount,net_amount,status,canonical_bank_mutation_id,canonical_key) VALUES(1,'legacy','8','2026-12-22',40,39,'posted',205,'legacy-orphan')");
+      await ownerApprove(client,context,405,205);
+    }),/existing settlement batch requires review/);
+    console.log("CP022_ORPHAN_BANK_EVIDENCE_FAIL_CLOSED_PASS");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
       await ownerApprove(client,context,405,205);
       await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
@@ -406,10 +434,6 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     const cp020ddl=(await readFile(resolve(repo,"lib/db/migrations/cp020-customer-portal-ledger-DRAFT.sql"),"utf8"))
       .replace(/public\.(?=(?:accounting_entries|accounting_entry_lines|cp020_protect_))/g,"pg_temp.");
     await client.query(cp020ddl);
-    const cp021ddl=await readFile(resolve(repo,"lib/db/migrations/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
-    const pairedDdl=await readFile(resolve(portalDir,"docs/cp021-customer-portal-invoice-event-DRAFT.sql"),"utf8");
-    assert.equal(cp021ddl,pairedDdl,"paired migration must be identical");
-    await client.query(cp021ddl.replaceAll("public.","pg_temp."));
     // Replay legacy sync twice: absolute paid snapshot, not payment increment;
     // existing customer portal invoices must never be inserted in legacy AR.
     assert.equal(await syncAr(qc,1,"2026-12"),2); // 905 not yet CP-tagged, 906 legacy
@@ -566,6 +590,18 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(finalGate.totalDebit,finalGate.totalCredit);
     assert.equal((await client.query("select count(*)::int n from accounting_entries where source='sales_invoice' and source_id=907")).rows[0].n,1);
     console.log("CP021_SAME_INVOICE_ISSUE_DP_FINAL_REFUND_CREDIT_NOTE_RECONCILIATION_GATE_PASS gross=100 paid=100 refund=15 credit=10 AR=5");
+    await client.query("SAVEPOINT cp022_legacy_anomaly");
+    await client.query(`INSERT INTO customer_portal_settlement_batches(company_id,provider_code,bank_account_id,settlement_date,gross_amount,net_amount,status,canonical_bank_mutation_id,canonical_key)
+      VALUES(1,'legacy','8','2026-12-24',10,10,'posted',999,'legacy-orphan-1'),(1,'legacy','8','2026-12-24',10,10,'posted',999,'legacy-orphan-2')`);
+    const blocked=await aging(client,1,"2026-12-24");
+    assert.equal(blocked.reconciled,false);
+    assert.deepEqual(blocked.settlementAnomalies,{duplicate_groups:1,orphan_batches:2});
+    assert.ok(blocked.issues.includes("AMBIGUOUS_BANK_LINK_GROUPS:1"));
+    assert.ok(blocked.issues.includes("ORPHAN_SETTLEMENT_BATCHES:2"));
+    await client.query("ROLLBACK TO SAVEPOINT cp022_legacy_anomaly; RELEASE SAVEPOINT cp022_legacy_anomaly");
+    assert.equal((await aging(client,1,"2026-12-24")).reconciled,true);
+    console.log("CP022_CST_DEV_TEXT_BIGINT_ENUM_AND_LEGACY_ANOMALY_GATE_PASS");
+
 
 
 

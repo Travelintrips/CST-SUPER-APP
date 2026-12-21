@@ -756,16 +756,6 @@ async function _postEntryCore(
     })),
   );
 
-  // Promote entry from 'draft' to target status now that lines are safely inserted.
-  // trg_block_posted_entry_update allows draft→posted/pending_approval transitions.
-  if (initialStatus !== "draft") {
-    await client
-      .update(accountingEntriesTable)
-      .set({ status: initialStatus as "posted" })
-      .where(eq(accountingEntriesTable.id, entry!.id));
-    entry = { ...entry!, status: initialStatus as "posted" };
-  }
-
   if (strictAtomic) {
     // The consumer must not leak audit/checksum writes outside its savepoint.
     // Use the same client and propagate any SQL failure. No implicit global
@@ -778,17 +768,25 @@ async function _postEntryCore(
       entryNumber: entry.entryNumber, source, sourceId, totalDebit, totalCredit,
       companyId: requireAccountingCompanyId(input.companyId), date: dateStr,
     })).digest("hex");
+    // CST-DEV has a BEFORE UPDATE guard on any posted entry. Persist
+    // the checksum and final status in a single draft->posted transition.
+    await client.execute(sql`
+      UPDATE accounting_entries SET checksum_hash=${checksum},status=${initialStatus} WHERE id=${entry.id} AND status='draft'
+    `);
+    entry = { ...entry!, status: initialStatus as "posted" };
     await client.execute(sql`
       INSERT INTO ledger_events (company_id,event_type,period,entry_id,actor,payload)
       VALUES (${requireAccountingCompanyId(input.companyId)},${source === "reversal" ? "REVERSE" : "POST"},${period},
               ${entry.id},${input.createdById ?? null},${payload}::jsonb)
     `);
-    await client.execute(sql`
-      UPDATE accounting_entries SET checksum_hash=${checksum} WHERE id=${entry.id}
-    `);
     return entry;
   }
 
+  // Legacy posting remains unchanged; strict posting never updates a posted entry.
+  if (initialStatus !== "draft") {
+    await client.update(accountingEntriesTable).set({ status: initialStatus as "posted" }).where(eq(accountingEntriesTable.id, entry!.id));
+    entry = { ...entry!, status: initialStatus as "posted" };
+  }
   // Emit POST ledger event without awaiting it. It intentionally uses global
   // db rather than the caller's transaction client so an audit-event failure
   // cannot poison the posting transaction. This is important when a governed

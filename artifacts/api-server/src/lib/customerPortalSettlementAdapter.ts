@@ -55,7 +55,7 @@ async function importEvidence(client:QueryClient,input:CustomerPortalSettlementI
   // Exact statement token: not gateway metadata, a fuzzy name, or an amount-only match.
   const tokens=String(m?.original_description??"").split(/[^A-Za-z0-9_-]+/);
   if(r.rows.length!==1||!m||m.source!=="bank_import"||m.company_id!==input.companyId||
-     m.batch_company!==input.companyId||m.bank_account_id!==input.config.bankAccountId||
+     m.batch_company!==input.companyId||String(m.bank_account_id)!==String(input.config.bankAccountId)||
      m.original_account!==input.config.bankAccountId||m.direction!=="IN"||
      m.original_credit==null||m.original_debit==null||Number(m.credit_amount)!==net||
      Number(m.debit_amount)!==0||Number(m.amount)!==net||Number(m.original_credit)!==net||
@@ -85,6 +85,13 @@ export async function approveCustomerPortalSettlementEvidence(
   await lockPayment(client,input);
   const m=await importEvidence(client,input,mutationId,a.net);
   assertUnposted(m);
+  // Legacy CST-DEV contains orphan/ambiguous batch links. Do not treat
+  // an inner-join miss as evidence that bank/payment is unused.
+  const batchConflicts=await client.query(`SELECT b.id FROM customer_portal_settlement_batches b
+    WHERE b.canonical_bank_mutation_id=$1 OR b.canonical_key=$2 OR EXISTS
+      (SELECT 1 FROM customer_portal_settlement_items i WHERE i.settlement_id=b.id AND i.payment_id=$3)
+    FOR UPDATE OF b`,[mutationId,"customer_portal:payment:"+input.paymentId,input.paymentId]);
+  if(batchConflicts.rows.length)throw review("existing settlement batch requires review");
   const matches=await client.query(`SELECT id,candidate_type,candidate_source,candidate_id,status
     FROM bank_reconciliation_matches WHERE (mutation_id=$1 OR
     (candidate_type='customer_portal_payment' AND candidate_source='public.payments' AND candidate_id=$2))
@@ -120,15 +127,19 @@ export async function settleCustomerPortalPayment(client:QueryClient,input:Custo
   if(!m.approved_at||!String(m.approved_by??"").trim()||audit.rows.length!==1) throw review("settlement approval audit missing");
   const others=await client.query("SELECT id,candidate_type,candidate_source,candidate_id,amount_match,order_id_match FROM bank_reconciliation_matches WHERE mutation_id=$1 AND status='approved' FOR UPDATE",[mutationId]);
   if(others.rows.length!==1||others.rows[0].candidate_type!=="customer_portal_payment"||
-      others.rows[0].candidate_source!=="public.payments"||others.rows[0].candidate_id!==input.paymentId||
+      others.rows[0].candidate_source!=="public.payments"||String(others.rows[0].candidate_id)!==String(input.paymentId)||
       !others.rows[0].amount_match||!others.rows[0].order_id_match)throw review("bank mutation approval ambiguous");
   const key="customer_portal:payment:"+input.paymentId;
+  const batchIdentity=await client.query(`SELECT b.id FROM customer_portal_settlement_batches b
+    WHERE b.canonical_bank_mutation_id=$1 OR b.canonical_key=$2 OR EXISTS
+      (SELECT 1 FROM customer_portal_settlement_items i WHERE i.settlement_id=b.id AND i.payment_id=$3)
+    FOR UPDATE OF b`,[mutationId,key,input.paymentId]);
   const existing=await client.query(`SELECT b.*,i.payment_id,i.gross_amount AS item_gross,i.status AS item_status,
     b.settlement_date::text AS bank_date
     FROM customer_portal_settlement_batches b JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
     WHERE i.payment_id=$1 OR b.canonical_bank_mutation_id=$2 OR b.canonical_key=$3 FOR UPDATE OF b,i`,[input.paymentId,mutationId,key]);
   const prior=existing.rows[0];
-  if(existing.rows.length>1)throw review("settlement identity ambiguous");
+  if(existing.rows.length>1||batchIdentity.rows.length!==existing.rows.length||prior&&String(batchIdentity.rows[0]?.id)!==String(prior.id))throw review("settlement identity ambiguous or orphaned");
   if(prior){
     if(prior.company_id!==input.companyId||prior.provider_code!==input.providerCode||
       String(prior.bank_account_id)!==String(input.config.bankAccountId)||prior.bank_date!==m.bank_date||
@@ -151,8 +162,8 @@ export async function settleCustomerPortalPayment(client:QueryClient,input:Custo
   if(!prior){
     const b=await client.query(`INSERT INTO customer_portal_settlement_batches
       (company_id,provider_code,bank_account_id,settlement_date,gross_amount,mdr_amount,fixed_fee_amount,fee_tax_amount,
-       net_amount,status,settlement_journal_id,canonical_bank_mutation_id,canonical_key)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'reconciled',$10,$11,$12) RETURNING id`,
+       net_amount,status,settlement_journal_id,canonical_bank_mutation_id,canonical_key,cp022_admitted)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'reconciled',$10,$11,$12,true) RETURNING id`,
       [input.companyId,input.providerCode,String(input.config.bankAccountId),m.bank_date,a.g,a.mdr,a.fixed,a.tax,a.net,journalEntryId,mutationId,key]);
     settlementId=Number(b.rows[0].id);
     await client.query("INSERT INTO customer_portal_settlement_items(settlement_id,payment_id,gross_amount) VALUES($1,$2,$3)",[settlementId,input.paymentId,a.g]);

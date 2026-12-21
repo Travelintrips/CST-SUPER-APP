@@ -29,7 +29,7 @@ export async function verifyCustomerPortalOwner(client:Client,c:OwnerContext){
   await client.query("SAVEPOINT cp019c_transaction_check");
   await client.query("RELEASE SAVEPOINT cp019c_transaction_check");
   const r=await client.query(`SELECT u.id FROM users u JOIN sessions s ON s.sess->'user'->>'id'=u.id
-    WHERE u.id=$1 AND s.sid=$2 AND s.expire>NOW() AND u.role::text='admin' AND u.company_id=1
+    WHERE u.id=$1 AND s.sid=$2 AND s.expire>NOW() AND u.role::text='admin' AND u.company_id=1 AND u.is_active IS TRUE
       -- Existing WA OTP login sets the server-side marker and expires_at.
       -- Require a fresh login (15 minutes); never accept password/dev/token
       -- sessions or a body-provided OTP assertion. No OTP code is changed.
@@ -40,6 +40,10 @@ export async function verifyCustomerPortalOwner(client:Client,c:OwnerContext){
         OR EXISTS(SELECT 1 FROM user_allowed_companies a WHERE a.user_id=u.id AND a.company_id=1))
     FOR SHARE OF u,s`,[c.userId,c.sessionId]);
   if(r.rows.length!==1)deny();
+  const schema=await client.query(`SELECT count(*)::int AS ready FROM pg_catalog.pg_class c
+    WHERE c.oid IN (to_regclass('customer_portal_invoice_finance_events'),to_regclass('customer_portal_payment_refunds'),to_regclass('customer_portal_credit_notes'))
+      AND c.relrowsecurity AND c.relforcerowsecurity AND has_table_privilege(c.oid,'SELECT')`);
+  if(schema.rows[0]?.ready!==3)invalid("CP022 protected finance schema missing");
 }
 async function lockInput(client:Client,paymentId:number){
   if(!int(paymentId))invalid("payment id invalid");
@@ -56,7 +60,7 @@ async function lockInput(client:Client,paymentId:number){
   if(events.rows.length!==1||!e||e.company_id!==1||e.currency!=="IDR"||!int(e.sales_document_id)||
     !token(e.provider_reference)||!e.payment_method||!e.payment_provider||!e.paid_at)invalid("event identity invalid");
   const d=await client.query("SELECT * FROM sales_documents WHERE id=$1 FOR UPDATE",[e.sales_document_id]);
-  const p=await client.query("SELECT * FROM payments WHERE id=$1 FOR UPDATE",[paymentId]);
+  const p=await client.query("SELECT *,paid_at::timestamptz AS finance_paid_at FROM payments WHERE id=$1 FOR UPDATE",[paymentId]);
   const doc=d.rows[0],payment=p.rows[0];
   if(d.rows.length!==1||p.rows.length!==1||doc.company_id!==1||payment.company_id!==1||
      doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status)||
@@ -133,14 +137,14 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
   const tokens=String(m?.original_description??"").split(/[^A-Za-z0-9_-]+/);
   const receiptDate=new Date(receipt.settlement_date).toISOString().slice(0,10);
   if(mres.rows.length!==1||!m||m.source!=="bank_import"||m.company_id!==1||m.batch_company!==1||
-    m.bank_account_id!==input.config.bankAccountId||m.original_account!==input.config.bankAccountId||
+    String(m.bank_account_id)!==String(input.config.bankAccountId)||m.original_account!==input.config.bankAccountId||
     m.direction!=="OUT"||m.original_credit==null||m.original_debit==null||Number(m.credit_amount)!==0||Number(m.original_credit)!==0||
     Number(m.debit_amount)!==amount||Number(m.original_debit)!==amount||Number(m.amount)!==amount||
     !m.original_key||m.original_key!==m.mutation_key||!m.bank_date||m.bank_date!==m.original_date||m.bank_date<receiptDate||
     ["REJECTED","DUPLICATE"].includes(m.original_status)||!tokens.includes(input.providerReference!)||!tokens.includes(refundReference))
     invalid("independent outgoing bank evidence mismatch");
   const prior=await client.query(`SELECT * FROM customer_portal_payment_refunds
-    WHERE bank_mutation_id=$1 OR refund_reference=$2 FOR UPDATE`,[mutationId,refundReference]);
+    WHERE bank_mutation_id=$1 OR refund_reference=$2`,[mutationId,refundReference]);
   const r=prior.rows[0];
   const args={companyId:1,paymentId,mutationId,bankAccountId:input.config.bankAccountId,
     bankCoaId:input.config.accountIds.RECEIVING_BANK??0,amount,bankDate:m.bank_date,
@@ -210,7 +214,7 @@ export async function issueCustomerPortalCreditNote(client:Client,c:OwnerContext
   if(docs.rows.length!==1||doc.company_id!==1||doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status))invalid("credit note invoice invalid");
   const totals=await loadCustomerPortalNetTotals(client,invoiceId,1);
   const ar=validateCustomerPortalAr(doc,totals);
-  const prior=await client.query("SELECT *,credit_date::text AS note_date FROM customer_portal_credit_notes WHERE sales_document_id=$1 OR credit_reference=$2 FOR UPDATE",[invoiceId,reference]);
+  const prior=await client.query("SELECT *,credit_date::text AS note_date FROM customer_portal_credit_notes WHERE sales_document_id=$1 OR credit_reference=$2",[invoiceId,reference]);
   const p=prior.rows[0];
   const args={companyId:1,invoiceId,docNumber:doc.doc_number,reference,amount,date:creditDate,actor:c.userId,reason:reason.trim()};
   if(p){
@@ -276,7 +280,7 @@ export async function recognizeCustomerPortalInvoice(client:Client,c:OwnerContex
     AND e.service_scope IS NOT DISTINCT FROM (SELECT min(l.service_scope::text) FROM sales_document_lines l WHERE l.document_id=d.id) AS exact
     FROM sales_documents d JOIN customer_portal_invoice_finance_events e ON e.sales_document_id=d.id
     WHERE d.id=$1 AND d.company_id=1 AND e.company_id=1 AND d.invoice_status='invoiced'
-    AND d.status in ('confirmed','done','completed') FOR UPDATE OF d FOR SHARE OF e`,[invoiceId]);
+    AND d.status::text in ('confirmed','done','completed') FOR UPDATE OF d`,[invoiceId]);
   const e=r.rows[0];
   if(r.rows.length!==1||e.exact!==true||e.correlation_id!==`customer_portal:invoice:${invoiceId}:issued`||e.currency!=="IDR"||e.tax_treatment!=="exclusive")invalid("issued invoice snapshot mismatch");
   const invoiceDate=new Date(e.invoice_date).toISOString().slice(0,10);

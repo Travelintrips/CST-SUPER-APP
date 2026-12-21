@@ -57,7 +57,7 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     assert.deepEqual(ownerRequest("aging-gl",fields,1),{asOf:"2026-12-24"});
     assert.throws(()=>ownerRequest("correct-fee",{...fields,entryId:"0",targetAccountId:"17"},1));
     await assert.rejects(callOwner("aging-gl",{},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:2,reconciled:true,rows:[],issues:[]})})),/tidak terverifikasi/);
-    assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:1,reconciled:false,balanced:true,issuanceEventSchemaInstalled:true,unrecognizedInvoiceAmount:"0.00",rows:[],issues:["UNSETTLED_PAYMENT:1"]})}))).reconciled,false);
+    assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:1,reconciled:false,balanced:true,issuanceEventSchemaInstalled:true,unrecognizedInvoiceAmount:"0.00",settlementAnomalies:{duplicate_groups:0,orphan_batches:0},rows:[],issues:["UNSETTLED_PAYMENT:1"]})}))).reconciled,false);
     assert.equal((await callOwner("cancel-invoice",{},1,async()=>({ok:true,json:async()=>({status:"cancelled",journalEntryId:81})}))).journalEntryId,81);
     await assert.rejects(callOwner("correct-fee",{},1,async()=>({ok:false,status:409})),/tidak dapat direkonsiliasi/);
     console.log("CP020_OWNER_UI_CANCELLATION_CORRECTION_REPORT_CONTRACT_PASS");
@@ -66,7 +66,12 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     assert.throws(()=>ownerRequest("recognize-invoice",fields,2));
     await assert.rejects(callOwner("recognize-invoice",{invoiceId:904},1,async()=>({ok:false,status:403})),/Akses Owner/);
     assert.equal((await callOwner("recognize-invoice",{invoiceId:904},1,async()=>({ok:true,json:async()=>({status:"posted",journalEntryId:91,replayed:false})}))).journalEntryId,91);
-    await assert.rejects(callOwner("aging-gl",{},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:1,reconciled:true,balanced:true,issuanceEventSchemaInstalled:false,unrecognizedInvoiceAmount:"0.00",rows:[],issues:[]})})),/tidak terverifikasi/);
+    await assert.rejects(callOwner("aging-gl",{},1,async()=>({ok:true,json:async()=>({scope:"customer_portal",companyId:1,reconciled:true,balanced:true,issuanceEventSchemaInstalled:false,unrecognizedInvoiceAmount:"0.00",settlementAnomalies:{duplicate_groups:0,orphan_batches:0},rows:[],issues:[]})})),/tidak terverifikasi/);
     console.log("CP021_OWNER_RECOGNITION_UI_RELEASE_REPORT_FAIL_CLOSED_PASS");
+    const anomaly={scope:"customer_portal",companyId:1,reconciled:false,balanced:true,issuanceEventSchemaInstalled:true,unrecognizedInvoiceAmount:"0.00",settlementAnomalies:{duplicate_groups:1,orphan_batches:2},rows:[],issues:["ORPHAN_SETTLEMENT_BATCHES:2"]};
+    assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>anomaly}))).reconciled,false);
+    await assert.rejects(callOwner("aging-gl",{},1,async()=>({ok:true,json:async()=>({...anomaly,reconciled:true})})),/tidak terverifikasi/);
+    await assert.rejects(callOwner("capability",{},1,async()=>({ok:false,status:409})),/tidak dapat direkonsiliasi/);
+    console.log("CP022_OWNER_UI_AMBIGUOUS_SETTLEMENT_AND_MISSING_SCHEMA_GATE_PASS");
   }finally{globalThis.fetch=restoreFetch;Object.assign(globalThis,saved);dom.window.close();await rm(tmp,{recursive:true,force:true});}
 });

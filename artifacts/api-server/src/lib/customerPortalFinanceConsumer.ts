@@ -27,7 +27,7 @@ export function validateManualPaymentProvenance(e:any,p:any,d:any){
     p.raw?.idempotencyKey!==e.provider_reference||p.provider_merchant_trade_no!==e.provider_reference||
     p.provider_order_id!==`portal-${e.sales_document_id}-${e.provider_reference}`||
     e.correlation_id!==`customer_portal:payment:${e.source_payment_id}:payment_confirmed`||
-    !e.paid_at||!p.paid_at||new Date(e.paid_at).getTime()!==new Date(p.paid_at).getTime())
+    !e.paid_at||!p.finance_paid_at||new Date(e.paid_at).getTime()!==new Date(p.finance_paid_at).getTime())
     throw manualReview("manual payment provenance mismatch");
 }
 export async function processCustomerPortalFinance(options: {
@@ -44,6 +44,10 @@ export async function processCustomerPortalFinance(options: {
   if (!options.useSavepoints) throw new Error("CUSTOMER_PORTAL_TRANSACTION_SAVEPOINT_REQUIRED");
   await client.query("SAVEPOINT cp019b_transaction_check");
   await client.query("RELEASE SAVEPOINT cp019b_transaction_check");
+  const schema=await client.query(`SELECT count(*)::int AS ready FROM pg_catalog.pg_class c
+    WHERE c.oid IN (to_regclass('customer_portal_invoice_finance_events'),to_regclass('customer_portal_payment_refunds'),to_regclass('customer_portal_credit_notes'))
+      AND c.relrowsecurity AND c.relforcerowsecurity AND has_table_privilege(c.oid,'SELECT')`);
+  if(schema.rows[0]?.ready!==3)throw manualReview("CP022 protected finance schema missing");
   const postingClient = drizzle(client) as unknown as AtomicPostingClient;
   const limit = options.limit ?? 50;
   const sourcePaymentIds = options.sourcePaymentIds ?? null;
@@ -96,7 +100,7 @@ export async function processCustomerPortalFinance(options: {
                sd.grand_total, sd.doc_number, sd.customer_name, sd.invoice_date,
                sd.invoice_status, sd.amount_paid, sd.payment_status AS invoice_payment_status,
                p.ref_kind AS payment_ref_kind, p.ref_id AS payment_ref_id,
-               p.status AS payment_status, p.amount AS payment_amount, to_jsonb(p) AS payment_snapshot, to_jsonb(sd) AS document_snapshot
+               p.status AS payment_status, p.amount AS payment_amount, (to_jsonb(p)||jsonb_build_object('finance_paid_at',p.paid_at::timestamptz)) AS payment_snapshot, to_jsonb(sd) AS document_snapshot
           FROM customer_payment_finance_events e
           JOIN payments p ON p.id=e.source_payment_id
           LEFT JOIN sales_documents sd ON sd.id=e.sales_document_id

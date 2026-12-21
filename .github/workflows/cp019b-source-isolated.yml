@@ -1,4 +1,4 @@
-name: CP-021 paired source and isolated finance release gate
+name: CP-022 CST-DEV schema parity and isolated finance release gate
 on:
   pull_request:
     branches: [main]
@@ -7,6 +7,8 @@ on:
       - 'artifacts/api-server/src/routes/payments.ts'
       - 'artifacts/api-server/src/lib/accounting.ts'
       - 'lib/db/migrations/cp021-*'
+      - 'lib/db/migrations/cp022-*'
+      - 'artifacts/api-server/scripts/cp022-*'
       - 'artifacts/api-server/src/routes/financeGovernance.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
       - 'artifacts/api-server/scripts/cp019d-*'
@@ -56,14 +58,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Travelintrips/CST-CUSTOMER-PORTAL
-          ref: 4436cdb330723703c52f6d5212be7e0cc0fec417
+          ref: 19367824d109bc5b74cf551198be68f51f5122de
           path: _cp021_portal
           persist-credentials: false
       - name: Exercise the actual canonical invoice adapter in disposable PostgreSQL
         run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-canonical-invoice.postgres-test.mjs
         env:
           CP021_PORTAL_DIR: ${{ github.workspace }}/_cp021_portal
-          CP021_PORTAL_SHA: 4436cdb330723703c52f6d5212be7e0cc0fec417
+          CP021_PORTAL_SHA: 19367824d109bc5b74cf551198be68f51f5122de
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise exact draft migration and rollback on disposable public schema
+        run: node --test artifacts/api-server/scripts/cp022-migration.postgres-test.mjs
+        env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise Finance Owner component in synthetic DOM
         run: node --test artifacts/api-server/scripts/cp019d-owner-ui.node-test.mjs

@@ -111,6 +111,13 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
     LEFT JOIN customer_portal_settlement_batches b ON b.id=i.settlement_id AND b.company_id=$1 AND b.status='reconciled' AND b.settlement_date<=$2::date
     WHERE e.company_id=$1 AND e.source_project='customer_portal' AND e.event_type='payment_confirmed' AND e.paid_at::date<=$2::date AND (b.id IS NULL OR NOT EXISTS(SELECT 1 FROM accounting_entries j WHERE j.id=b.settlement_journal_id AND j.company_id=$1 AND j.source='sales_payment' AND j.source_id=e.source_payment_id AND j.source_module='customer_portal' AND j.status='posted' AND j.date<=$2::date))`,[companyId,asOf]);
   for(const p of pending.rows)issues.push("UNSETTLED_PAYMENT:"+p.source_payment_id);
+  const legacy=(await client.query(`WITH scoped AS (
+    SELECT b.id,b.canonical_bank_mutation_id FROM customer_portal_settlement_batches b
+      WHERE b.company_id=$1 AND b.canonical_bank_mutation_id IS NOT NULL AND b.settlement_date<=$2::date
+  ) SELECT (SELECT count(*)::int FROM (SELECT canonical_bank_mutation_id FROM scoped GROUP BY canonical_bank_mutation_id HAVING count(*)>1) d) AS duplicate_groups,
+    (SELECT count(*)::int FROM scoped b WHERE NOT EXISTS(SELECT 1 FROM customer_portal_settlement_items i WHERE i.settlement_id=b.id)) AS orphan_batches`,[companyId,asOf])).rows[0];
+  if(legacy.duplicate_groups>0)issues.push("AMBIGUOUS_BANK_LINK_GROUPS:"+legacy.duplicate_groups);
+  if(legacy.orphan_batches>0)issues.push("ORPHAN_SETTLEMENT_BATCHES:"+legacy.orphan_batches);
   const issuanceInstalled=(await client.query("SELECT to_regclass('customer_portal_invoice_finance_events') IS NOT NULL AS installed")).rows[0]?.installed===true;
   let unrecognized=0n;
   if(!issuanceInstalled)issues.push("INVOICE_EVENT_SCHEMA_MISSING");
@@ -141,7 +148,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
       if(documentOutstanding!==signed(r.expected))issues.push("DOCUMENT_AR_MISMATCH:"+r.id);
     }
   }
-  return {companyId,asOf,scope:"customer_portal",rows,buckets:Object.fromEntries(Object.entries(buckets).map(([k,v])=>[k,decimal(v)])),accounts:accounts.rows,
+  return {companyId,asOf,scope:"customer_portal",settlementAnomalies:legacy,rows,buckets:Object.fromEntries(Object.entries(buckets).map(([k,v])=>[k,decimal(v)])),accounts:accounts.rows,
     issuanceEventSchemaInstalled:issuanceInstalled,unrecognizedInvoiceAmount:decimal(unrecognized),totalOutstanding:decimal(total),glAr:decimal(ledgerAr),totalDebit:decimal(debit),totalCredit:decimal(credit),balanced:debit===credit,
     reconciled:issues.length===0,issues};
 }
