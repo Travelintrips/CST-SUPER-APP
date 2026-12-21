@@ -1895,12 +1895,13 @@ export async function postCustomerPortalInvoiceReversalAtomic(
   if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_DATE_INVALID");
   const docs=await client.execute(sql`SELECT id,company_id,doc_number,amount_paid,status FROM sales_documents WHERE id=${args.salesDocId} FOR UPDATE`);
   const doc=docs.rows[0] as {company_id:number;doc_number:string;amount_paid:string;status:string}|undefined;
-  if(docs.rows.length!==1||doc?.company_id!==companyId||doc.doc_number!==args.docNumber||doc.status!=="cancelled"||doc.amount_paid==null||Number(doc.amount_paid)!==0) throw new Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
+  if(docs.rows.length!==1||doc?.company_id!==companyId||doc.doc_number!==args.docNumber)throw Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
   const creditLedger=await client.execute(sql`SELECT to_regclass('customer_portal_credit_notes') IS NOT NULL AS installed`);
   if(creditLedger.rows[0]?.installed===true){
     const notes=await client.execute(sql`SELECT sales_document_id FROM customer_portal_credit_notes WHERE sales_document_id=${args.salesDocId}`);
     if(notes.rows.length)throw Error("CP019D_CREDIT_NOTE_REQUIRES_REVIEW");
   }
+  if(doc.status!=="cancelled"||doc.amount_paid==null||Number(doc.amount_paid)!==0)throw Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
   const active=await client.execute(sql`SELECT id FROM payments WHERE ref_kind='sales' AND ref_id=${args.salesDocId} AND status IN ('pending','paid') FOR UPDATE`);
   if(active.rows.length)throw new Error("CUSTOMER_PORTAL_REVERSAL_PAYMENT_REQUIRES_REVIEW");
   const orig=await client.execute(sql`SELECT id,journal_id,ref,date::text,status,total_debit,total_credit,source_module,source_event_id
