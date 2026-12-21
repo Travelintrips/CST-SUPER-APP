@@ -30,6 +30,12 @@ async function requireOwner(client:Client,c:OwnerContext){
   await client.query("RELEASE SAVEPOINT cp019c_transaction_check");
   const r=await client.query(`SELECT u.id FROM users u JOIN sessions s ON s.sess->'user'->>'id'=u.id
     WHERE u.id=$1 AND s.sid=$2 AND s.expire>NOW() AND u.role::text='admin' AND u.company_id=1
+      -- Existing WA OTP login sets the server-side marker and expires_at.
+      -- Require a fresh login (15 minutes); never accept password/dev/token
+      -- sessions or a body-provided OTP assertion. No OTP code is changed.
+      AND s.sess->>'access_token'='wa-otp'
+      AND (CASE WHEN jsonb_typeof(s.sess->'expires_at')='number' THEN (s.sess->>'expires_at')::numeric ELSE 0 END)
+        BETWEEN EXTRACT(EPOCH FROM NOW())+604800-900 AND EXTRACT(EPOCH FROM NOW())+604800+60
       AND (NOT EXISTS(SELECT 1 FROM user_allowed_companies a WHERE a.user_id=u.id)
         OR EXISTS(SELECT 1 FROM user_allowed_companies a WHERE a.user_id=u.id AND a.company_id=1))
     FOR SHARE OF u,s`,[c.userId,c.sessionId]);
@@ -70,6 +76,8 @@ export async function approveAndReconcileCustomerPortal(client:Client,c:OwnerCon
   if(!int(mutationId))invalid("mutation id invalid");
   const {input,processing}=await lockInput(client,paymentId);
   if(processing.status==="posted"){
+    const installed=(await client.query("SELECT to_regclass('customer_portal_payment_refunds') IS NOT NULL AS installed")).rows[0]?.installed===true;
+    if(installed && (await client.query("SELECT payment_id FROM customer_portal_payment_refunds WHERE payment_id=$1",[paymentId])).rows.length)invalid("payment already refunded");
     const prior=await client.query(`SELECT b.canonical_bank_mutation_id FROM customer_portal_settlement_batches b
       JOIN customer_portal_settlement_items i ON i.settlement_id=b.id WHERE i.payment_id=$1 AND b.company_id=1`,[paymentId]);
     if(prior.rows.length!==1||prior.rows[0].canonical_bank_mutation_id!==mutationId)invalid("replay mutation mismatch");
@@ -139,6 +147,12 @@ export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext
       m.linked_transaction_type!=="customer_portal_refund"||m.linked_transaction_id!==paymentId||
       m.original_linked_type!=="customer_portal_refund"||m.original_linked_id!==paymentId||
       m.status!=="approved"||!m.accounting_posted)invalid("refund replay conflict");
+    const proof=await client.query(`SELECT id FROM bank_reconciliation_matches WHERE mutation_id=$1 AND candidate_type='customer_portal_refund'
+      AND candidate_source='public.payments' AND candidate_id=$2 AND status='approved' AND amount_match AND order_id_match FOR SHARE`,[mutationId,paymentId]);
+    const audit=await client.query(`SELECT id FROM bank_reconciliation_audit WHERE mutation_id=$1 AND action='CUSTOMER_PORTAL_REFUND_RECONCILED'
+      AND actor=$2 AND meta->>'payment_id'=$3 AND meta->>'journal_id'=$4 AND meta->>'refund_reference'=$5 FOR SHARE`,
+      [mutationId,c.userId,String(paymentId),String(r.journal_entry_id),refundReference]);
+    if(proof.rows.length!==1||audit.rows.length!==1)invalid("refund approval audit mismatch");
     const jid=await postCustomerPortalRefundAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
     if(jid!==r.journal_entry_id)invalid("refund journal replay conflict");
     return {status:"refunded",replayed:true,journalEntryId:jid};

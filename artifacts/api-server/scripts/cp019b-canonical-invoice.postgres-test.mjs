@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {createRequire} from "node:module";
 import {resolve,dirname} from "node:path";
 import {pathToFileURL,fileURLToPath} from "node:url";
-import {mkdtemp,rm} from "node:fs/promises";
+import {mkdtemp,rm,readFile} from "node:fs/promises";
 import {withCustomerPortalFinanceSavepoint} from "../src/lib/customerPortalFinanceSavepoint.ts";
 
 const require=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json");
@@ -217,14 +217,12 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       CREATE TEMP TABLE sessions(sid text primary key,sess jsonb,expire timestamptz);
       CREATE TEMP TABLE user_allowed_companies(user_id text,company_id int);
       INSERT INTO users VALUES('owner-fixture','admin',1),('other-admin','admin',1),('wrong-company','admin',2);
-      INSERT INTO sessions VALUES('owner-session','{"user":{"id":"owner-fixture"}}',NOW()+INTERVAL '1 hour'),
-        ('other-session','{"user":{"id":"other-admin"}}',NOW()+INTERVAL '1 hour'),
-        ('expired-session','{"user":{"id":"owner-fixture"}}',NOW()-INTERVAL '1 hour');
-      CREATE TEMP TABLE customer_portal_payment_refunds(payment_id int primary key REFERENCES payments(id),
-        company_id int CHECK(company_id=1),sales_document_id int REFERENCES sales_documents(id),
-        bank_mutation_id int unique REFERENCES bank_mutations(id),refund_reference text unique NOT NULL,
-        amount numeric(14,2) CHECK(amount>0),journal_entry_id int unique REFERENCES accounting_entries(id),
-        owner_id text,bank_date date);
+      INSERT INTO sessions VALUES
+        ('owner-session',jsonb_build_object('user',jsonb_build_object('id','owner-fixture'),'access_token','wa-otp','expires_at',EXTRACT(EPOCH FROM NOW())+604800),NOW()+INTERVAL '7 days'),
+        ('other-session',jsonb_build_object('user',jsonb_build_object('id','other-admin'),'access_token','wa-otp','expires_at',EXTRACT(EPOCH FROM NOW())+604800),NOW()+INTERVAL '7 days'),
+        ('expired-session',jsonb_build_object('user',jsonb_build_object('id','owner-fixture'),'access_token','wa-otp','expires_at',EXTRACT(EPOCH FROM NOW())+604800),NOW()-INTERVAL '1 hour'),
+        ('nonotp-session',jsonb_build_object('user',jsonb_build_object('id','owner-fixture'),'access_token','dev','expires_at',EXTRACT(EPOCH FROM NOW())+604800),NOW()+INTERVAL '7 days'),
+        ('stale-otp',jsonb_build_object('user',jsonb_build_object('id','owner-fixture'),'access_token','wa-otp','expires_at',EXTRACT(EPOCH FROM NOW())+604800-1800),NOW()+INTERVAL '7 days');
       CREATE FUNCTION public.resolve_customer_portal_finance_config(int,text,text,date) RETURNS TABLE(
         config_id int,config_version int,payment_config_id int,tax_mapping_id int,effective_configuration_identity text,
         tax_rule_id int,tax_rate numeric,tax_direction text,bank_account_id int,bank_account_number text,bank_name text,
@@ -249,6 +247,12 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         (208,1,8,'2026-12-24',0,60,60,'OUT','BANK-108','bank_import',77,108,'unmatched'),
         (209,1,8,'2026-12-24',0,60,60,'OUT','BANK-109','bank_import',77,109,'unmatched');
     `);
+    // Execute the actual draft DDL in fixture temp schema only. Keep the
+    // canonical candidate-source string literal unchanged.
+    const ddl=(await readFile(resolve(repo,"lib/db/migrations/cp019c-customer-portal-refunds-DRAFT.sql"),"utf8"))
+      .replace(/public\.(?=(?:customer_portal_payment_refunds|payments|sales_documents|bank_mutations|accounting_entries|bank_mutation_imports|bank_reconciliation_matches|cp019c_protect_))/g,"pg_temp.")
+      .replaceAll("'pg_temp.payments'","'public.payments'");
+    await client.query(ddl);
     const context={userId:"owner-fixture",sessionId:"owner-session",internal:true,companyId:1,origin:"https://fixture.invalid"};
     // Synthetic env only; never read real connection/env secrets.
     process.env.APP_ENV="development";
@@ -261,7 +265,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS="enabled";
     assert.equal(enabled(),true);
     for(const bad of [{...context,userId:"other-admin",sessionId:"other-session"},{...context,sessionId:"expired-session"},
-      {...context,internal:false},{...context,companyId:2},{...context,origin:"https://wrong.invalid"},{...context,sessionId:"other-session"}]){
+      {...context,sessionId:"nonotp-session"},{...context,sessionId:"stale-otp"},{...context,internal:false},{...context,companyId:2},{...context,origin:"https://wrong.invalid"},{...context,sessionId:"other-session"}]){
       await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,bad,405,205)),/AUTHORIZATION_REQUIRED/);
     }
     await client.query("insert into user_allowed_companies values('owner-fixture',2)");
@@ -293,6 +297,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     const r1=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"));
     assert.equal(r1.status,"refunded");
     assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"))).replayed,true);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/already refunded/);
     const r2=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,406,209,"REFUND-406"));
     assert.deepEqual((await client.query("select amount_paid::text a,payment_status::text s from sales_documents where id=904")).rows[0],{a:"0",s:"unpaid"});
     assert.equal((await client.query("select count(*)::int n from payments where id in(405,406) and status='paid'")).rows[0].n,2);
@@ -300,7 +305,11 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r2.journalEntryId]),[
       {account_id:11,balance:"100.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
     ]);
-    console.log("CP019C_FULL_REFUND_AR_GL_EVIDENCE_REPLAY_ROLLBACK_PASS");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutations set status='void' where id=207")),/CANONICAL_BANK_LINK_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("update bank_mutation_imports set journal_entry_id=null where id=107")),/CANONICAL_IMPORT_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from bank_reconciliation_matches where mutation_id=205")),/CANONICAL_APPROVAL_IMMUTABLE/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("delete from customer_portal_payment_refunds where payment_id=405")),/REFUND_IMMUTABLE/);
+    console.log("CP019C_FULL_REFUND_AR_GL_EVIDENCE_REPLAY_ROLLBACK_IMMUTABILITY_PASS");
     await client.query("ROLLBACK");
   }finally{
     await client.query("ROLLBACK").catch(()=>{});
