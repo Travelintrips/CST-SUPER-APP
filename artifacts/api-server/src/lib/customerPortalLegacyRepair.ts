@@ -53,6 +53,14 @@ const eligible=(r:Evidence)=>!r.groupOtherCompany&&!r.admitted&&r.status==="post
 const digest=(rows:Evidence[])=>createHash("sha256").update(JSON.stringify(rows)).digest("hex");
 export async function auditCustomerPortalLegacySettlements(client:Client,companyId:number,mutationId?:number){
  if(companyId!==1||(mutationId!==undefined&&!validId(mutationId)))throw reject("scope");
+ // A tenant-filtered source view cannot certify that an apparently missing
+ // payment or sibling truly does not exist. Do not elevate or bypass RLS.
+ const visibility=await client.query(`SELECT bool_or(row_security_active(x::regclass)) AS filtered
+ FROM unnest(ARRAY['public.accounting_entries','public.bank_mutation_imports','public.bank_mutations',
+ 'public.bank_reconciliation_audit','public.bank_reconciliation_matches','public.customer_finance_processing',
+ 'public.customer_payment_finance_events','public.customer_portal_settlement_batches','public.customer_portal_settlement_items',
+ 'public.ledger_events','public.payments']) x`);
+ if(visibility.rows[0]?.filtered!==false)throw reject("incomplete source visibility");
  const result=await client.query<Evidence>(evidenceSql,[companyId,mutationId??null]);
  const byGroup=new Map<number,Evidence[]>();
  for(const r of result.rows){const group=byGroup.get(r.mutationId)??[]; group.push(r);byGroup.set(r.mutationId,group)}
@@ -63,7 +71,7 @@ export async function auditCustomerPortalLegacySettlements(client:Client,company
  const groups=Array.from(byGroup,([id,rows])=>{
    const d=digest(rows), prior=review.get(id), ids=rows.map(r=>r.batchId);
    const orphanCount=rows.filter(r=>r.itemCount===0).length;
-   const canQuarantine=rows.every(eligible);
+   const canQuarantine=validId(id)&&rows.every(eligible);
    const status=prior?(prior.digest===d&&prior.batchCount===ids.length&&JSON.stringify(prior.batchIds)===JSON.stringify(ids)&&canQuarantine?"QUARANTINED_REVIEW_ONLY":"STALE_QUARANTINE"):canQuarantine?"ELIGIBLE_REVIEW_ONLY":"MANUAL_REVIEW";
    return {mutationId:id,digest:d,batchIds:ids,orphanCount,duplicate:rows.length>1,status,evidence:rows};
  }).filter(g=>g.duplicate||g.orphanCount>0||review.has(g.mutationId));

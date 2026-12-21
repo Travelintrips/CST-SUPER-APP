@@ -34,7 +34,7 @@ INSERT INTO customer_portal_settlement_batches
  SELECT i,1,CASE WHEN i<=16 THEN 1000+(i-1)/2 ELSE 1000+i END,'customer_portal:payment:'||(2000+i),'posted',3000+i,false
  FROM generate_series(1,42) i;
 -- 8 duplicate groups (16 rows), 26 singleton groups, 42 missing items, 17 missing bank rows.
-INSERT INTO bank_mutations SELECT DISTINCT canonical_bank_mutation_id,1,NULL,NULL,NULL,'google_sheet','synthetic'
+INSERT INTO bank_mutations SELECT DISTINCT canonical_bank_mutation_id,1,NULL::text,NULL::text,NULL::int,'google_sheet','synthetic'
  FROM customer_portal_settlement_batches WHERE id<=25;
 INSERT INTO bank_reconciliation_audit SELECT mutation,mutation,'UNRELATED_HISTORICAL_AUDIT' FROM
  (SELECT DISTINCT canonical_bank_mutation_id mutation FROM customer_portal_settlement_batches) x;
@@ -88,6 +88,9 @@ test("CP023 exact synthetic audit, atomic quarantine, immutable financial histor
   await tx(c,async()=>{await c.query("SET LOCAL ROLE cp022_finance_consumer");assert.equal((await c.query("SELECT count(*)::int n FROM customer_portal_legacy_quarantines")).rows[0].n,34)});
   await rejectTx(c,async()=>{await c.query("SET LOCAL ROLE cp022_finance_consumer");await c.query("INSERT INTO customer_portal_legacy_quarantine_items VALUES(1,1,1000)")},/permission denied/);
   assert.equal((await c.query("SELECT count(*)::int n FROM pg_class WHERE relname IN ('customer_portal_legacy_quarantines','customer_portal_legacy_quarantine_items') AND relrowsecurity AND relforcerowsecurity")).rows[0].n,2);
+  // A tenant-filtered reader cannot mistake hidden source records for missing evidence.
+  await c.query("ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY; GRANT SELECT ON public.payments TO cp022_finance_consumer; CREATE POLICY cp023_fixture_tenant ON public.payments FOR SELECT TO cp022_finance_consumer USING(company_id=1)");
+  await rejectTx(c,async()=>{await c.query("SET LOCAL ROLE cp022_finance_consumer");await audit(c,1)},/incomplete source visibility/);
   console.log("CP023_42_ORPHANS_8_DUPLICATE_GROUPS_34_QUARANTINES_PASS");
   console.log("CP023_IMMUTABLE_BANK_PAYMENT_GL_ROLLBACK_CONCURRENCY_RLS_PASS");
   // Change evidence after review: never hide the unresolved anomaly.
