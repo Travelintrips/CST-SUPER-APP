@@ -32,7 +32,7 @@ CREATE TYPE public.sales_invoice_status AS ENUM ('none','to_invoice','invoiced')
       CREATE ROLE service_role NOLOGIN NOSUPERUSER BYPASSRLS;
       ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon,authenticated,service_role;
       CREATE TABLE public.sales_documents(id integer PRIMARY KEY,company_id integer,customer_id integer,status public.sales_doc_status,invoice_status public.sales_invoice_status,invoice_date date,due_date date);
-      CREATE TABLE public.payments(id integer PRIMARY KEY,ref_kind public.payment_ref_kind,provider public.payment_provider,paid_at timestamp);
+      CREATE TABLE public.payments(id integer PRIMARY KEY,company_id integer,ref_id integer,ref_kind public.payment_ref_kind,provider public.payment_provider,paid_at timestamp);
       CREATE TABLE public.bank_mutations(id integer PRIMARY KEY,company_id integer,bank_account_id text,transaction_date text,amount numeric,credit_amount numeric,debit_amount numeric,direction text,mutation_key text,source text,import_batch_id int,import_row_id int,status text,journal_entry_id int,accounting_posted bool,linked_transaction_type text,linked_transaction_id int,approved_by text,approved_at timestamptz);
       CREATE TABLE public.bank_mutation_imports(id integer PRIMARY KEY,import_batch_id int,unique_key text,description text,credit numeric,debit numeric,bank_account_id integer,transaction_date date,status text,journal_entry_id int,linked_transaction_type text,linked_transaction_id int);
       CREATE TABLE public.bank_reconciliation_matches(id integer PRIMARY KEY,candidate_type text,candidate_source text,candidate_id text,status text);
@@ -43,7 +43,7 @@ CREATE TYPE public.sales_invoice_status AS ENUM ('none','to_invoice','invoiced')
       CREATE TABLE public.accounting_entries(id integer PRIMARY KEY,company_id int,journal_id int,date date,ref text,description text,source public.accounting_entry_source,source_id int,source_module text,source_event_id text,status public.accounting_entry_status,total_debit numeric,total_credit numeric,created_by_id text,bank_account_id text,payment_method text,payment_provider text,checksum_hash text);
       CREATE TABLE public.accounting_entry_lines(id integer PRIMARY KEY,entry_id integer REFERENCES public.accounting_entries(id));
       INSERT INTO public.sales_documents VALUES(1,1,42,'confirmed','invoiced','2026-12-21','2027-01-21'),(2,2,43,'confirmed','invoiced','2026-12-21','2027-01-21');
-      INSERT INTO public.payments VALUES(1,'sales','paylabs','2026-12-21');
+      INSERT INTO public.payments VALUES(1,1,1,'sales','paylabs','2026-12-21'),(2,2,2,'sales','paylabs','2026-12-21');
       INSERT INTO public.bank_mutations(id,company_id,bank_account_id,transaction_date) VALUES(51,1,'8','2026-12-21'),(52,1,'8','2026-12-21');
       INSERT INTO public.accounting_entries(id,company_id,source,status,source_module) VALUES(1,1,'manual','posted','fixture_legacy'),(2,1,'manual','posted','fixture_legacy');
       INSERT INTO public.customer_portal_settlement_batches(company_id,canonical_bank_mutation_id,canonical_key) VALUES(1,51,'legacy-orphan-a'),(1,51,'legacy-orphan-b');
@@ -83,12 +83,15 @@ CREATE TYPE public.sales_invoice_status AS ENUM ('none','to_invoice','invoiced')
     await q("SET LOCAL ROLE cp022_portal_producer");
     await q(insert,[1,1]);
     await assert.rejects(sp(()=>q(insert,[2,2])),{code:"42501"});
+    await assert.rejects(sp(()=>q(insert,[2,1])),{code:"23503"}); // forged company field cannot relabel another company's document
     assert.equal((await one("select count(*)::int n from public.customer_portal_invoice_finance_events")).n,1);
     await assert.rejects(sp(()=>q("update public.customer_portal_invoice_finance_events set doc_number='wrong'")),{code:"42501"});
     await assert.rejects(sp(()=>q("insert into public.customer_portal_credit_notes(sales_document_id) values(1)")),{code:"42501"});
     await q("RESET ROLE; SET LOCAL ROLE cp022_finance_consumer");
     assert.equal((await one("select count(*)::int n from public.customer_portal_invoice_finance_events")).n,1);
     await assert.rejects(sp(()=>q(insert,[2,1])),{code:"42501"});
+    await assert.rejects(sp(()=>q("insert into public.customer_portal_credit_notes(sales_document_id,company_id,credit_reference,amount,net_amount,tax_amount,journal_entry_id,owner_id,credit_date,reason) values(2,1,'CN-FORGED',10,9,1,1,'owner-fixture','2026-12-21','QA')")),{code:"23503"});
+    await assert.rejects(sp(()=>q("insert into public.customer_portal_payment_refunds(payment_id,company_id,sales_document_id,bank_mutation_id,refund_reference,amount,journal_entry_id,owner_id,bank_date) values(2,1,1,52,'RF-FORGED',15,2,'owner-fixture','2026-12-21')")),{code:"23503"});
     await q("insert into public.customer_portal_credit_notes(sales_document_id,company_id,credit_reference,amount,net_amount,tax_amount,journal_entry_id,owner_id,credit_date,reason) values(1,1,'CN-TEST',10,9,1,1,'owner-fixture','2026-12-21','QA')");
     await q("insert into public.customer_portal_payment_refunds(payment_id,company_id,sales_document_id,bank_mutation_id,refund_reference,amount,journal_entry_id,owner_id,bank_date) values(1,1,1,52,'RF-TEST',15,2,'owner-fixture','2026-12-21')");
     await assert.rejects(sp(()=>q("delete from public.customer_portal_credit_notes")),{code:"42501"});
@@ -96,7 +99,7 @@ CREATE TYPE public.sales_invoice_status AS ENUM ('none','to_invoice','invoiced')
     assert.equal((await one("select count(*)::int n from public.customer_portal_payment_refunds")).n,1);
     await q("insert into public.customer_portal_settlement_batches(company_id,canonical_bank_mutation_id,canonical_key,cp022_admitted) values(1,52,'customer_portal:payment:1',true)");
     await assert.rejects(sp(()=>q("insert into public.customer_portal_settlement_batches(company_id,canonical_bank_mutation_id,canonical_key,cp022_admitted) values(1,52,'customer_portal:payment:2',true)")),{code:"23505"});
-    console.log("CP022_FORCE_RLS_EXPLICIT_API_REVOKE_LEAST_PRIVILEGE_NEW_LINK_UNIQUE_PASS");
+    console.log("CP022_FORCE_RLS_EXPLICIT_API_REVOKE_LEAST_PRIVILEGE_NEW_LINK_UNIQUE_PASS\nCP022_COMPOSITE_FOREIGN_KEYS_TENANT_SPOOF_DENIED_PASS");
     await assert.rejects(sp(rollback),/CP022_ROLLBACK_BLOCKED_FINANCIAL_HISTORY/);
     assert.equal((await one("select count(*)::int n from public.customer_portal_invoice_finance_events")).n,1);
     assert.equal((await one("select count(*)::int n from public.customer_portal_settlement_batches")).n,3);

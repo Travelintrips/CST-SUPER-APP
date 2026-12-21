@@ -4,6 +4,24 @@ ALTER TABLE public.customer_portal_settlement_batches ADD CONSTRAINT cp022_admit
  CHECK(NOT cp022_admitted OR (company_id=1 AND canonical_bank_mutation_id IS NOT NULL AND canonical_key ~ '^customer_portal:payment:[1-9][0-9]*$'));
 CREATE UNIQUE INDEX cp022_admitted_bank_unique ON public.customer_portal_settlement_batches(canonical_bank_mutation_id) WHERE cp022_admitted;
 
+-- The tenant field itself is not sufficient: a writer must not relabel a
+-- foreign-company document as company 1. Existing primary keys guarantee
+-- these composite identities can be indexed without deduplicating history.
+CREATE UNIQUE INDEX cp022_sales_document_company_identity ON public.sales_documents(id,company_id);
+CREATE UNIQUE INDEX cp022_payment_company_invoice_identity ON public.payments(id,company_id,ref_id);
+CREATE UNIQUE INDEX cp022_bank_mutation_company_identity ON public.bank_mutations(id,company_id);
+CREATE UNIQUE INDEX cp022_journal_company_identity ON public.accounting_entries(id,company_id);
+ALTER TABLE public.customer_portal_invoice_finance_events ADD CONSTRAINT cp022_issued_doc_company_fk
+ FOREIGN KEY(sales_document_id,company_id) REFERENCES public.sales_documents(id,company_id);
+ALTER TABLE public.customer_portal_credit_notes ADD CONSTRAINT cp022_credit_doc_company_fk
+ FOREIGN KEY(sales_document_id,company_id) REFERENCES public.sales_documents(id,company_id),
+ ADD CONSTRAINT cp022_credit_journal_company_fk FOREIGN KEY(journal_entry_id,company_id) REFERENCES public.accounting_entries(id,company_id);
+ALTER TABLE public.customer_portal_payment_refunds ADD CONSTRAINT cp022_refund_doc_company_fk
+ FOREIGN KEY(sales_document_id,company_id) REFERENCES public.sales_documents(id,company_id),
+ ADD CONSTRAINT cp022_refund_payment_company_invoice_fk FOREIGN KEY(payment_id,company_id,sales_document_id) REFERENCES public.payments(id,company_id,ref_id),
+ ADD CONSTRAINT cp022_refund_bank_company_fk FOREIGN KEY(bank_mutation_id,company_id) REFERENCES public.bank_mutations(id,company_id),
+ ADD CONSTRAINT cp022_refund_journal_company_fk FOREIGN KEY(journal_entry_id,company_id) REFERENCES public.accounting_entries(id,company_id);
+
 -- No login or membership is created or assigned. Runtime identities must be
 -- verified separately; do not widen existing grants or bypass policies.
 CREATE ROLE cp022_portal_producer NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT;

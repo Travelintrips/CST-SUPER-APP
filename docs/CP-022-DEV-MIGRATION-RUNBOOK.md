@@ -10,7 +10,7 @@ Preflight must run in an explicit transaction with the independently confirmed D
 4. `cp021-customer-portal-invoice-event-DRAFT.sql`
 5. `cp022-admission-DRAFT.sql`
 
-Only a migration runner with explicit approval, backup/restore evidence, and verified runtime role identities may execute. Review current role membership, inherited grants and API exposure; the draft assigns NOLOGIN roles to no existing login. It restricts only the newly created objects, not unrelated live roles. No change to OTP. Do not use a privileged bypass-RLS service login as proof of runtime-user isolation.
+Only a migration runner with explicit approval, backup/restore evidence, and verified runtime role identities may execute. Review current role membership, inherited grants and API exposure; the draft assigns NOLOGIN roles to no existing login. It restricts only the newly created objects, not unrelated live roles. Composite foreign keys bind new events/refunds/notes to the actual company of source documents, payments, bank mutations and journals; review index-building locks on shared tables in a separately approved maintenance window. No change to OTP. Do not use a privileged bypass-RLS service login as proof of runtime-user isolation.
 
 Before financial data has been written, `cp022-rollback-DRAFT.sql` reverses only this bundle within a transaction, preserves older batches, and rejects partial deployment. After financial history exists, the down migration fails closed: disable the candidate feature/config through approved operations and plan append-only correction/forward recovery instead of deleting journals or evidence.
 
