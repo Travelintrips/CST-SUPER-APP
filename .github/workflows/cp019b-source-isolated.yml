@@ -1,0 +1,21 @@
+name: CP-019B source and isolated AR contract
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'artifacts/api-server/src/lib/customerPortal*'
+      - 'artifacts/api-server/src/routes/payments.ts'
+      - 'artifacts/api-server/scripts/cp019b-*'
+      - '.github/workflows/cp019b-source-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  ar-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-ar.node-test.mjs

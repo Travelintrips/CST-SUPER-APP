@@ -2,6 +2,7 @@ import { db } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { customerPortalPaymentCorrelation } from "./customerPortalPaymentContract.js";
 import { getCustomerPortalFinanceMode } from "./financeBoundary.js";
+import { reconcileCustomerPortalAr } from "./customerPortalArContract.js";
 
 type ConfirmationInput = {
   paymentId: number;
@@ -31,6 +32,28 @@ export async function confirmCustomerPortalPayment(
   input: ConfirmationInput,
 ): Promise<ConfirmationResult> {
   return db.transaction(async (tx) => {
+    // Match standalone Customer Portal: invoice first, payment second.
+    // Discover the immutable reference without taking the payment row lock.
+    const reference = await tx.execute(sql`
+      SELECT ref_kind, ref_id FROM payments WHERE id = ${input.paymentId}
+    `);
+    const ref = (reference.rows as any[])[0];
+    if (!ref) throw new Error("Payment not found");
+    const mode = getCustomerPortalFinanceMode();
+    let invoice: any = null;
+    if (ref.ref_kind === "sales") {
+      const result = await tx.execute(sql`
+        SELECT id, company_id, grand_total, amount_paid, payment_status,
+               invoice_status, status
+          FROM sales_documents WHERE id = ${ref.ref_id} FOR UPDATE
+      `);
+      invoice = (result.rows as any[])[0];
+      if (!invoice || Number(invoice.company_id) !== input.companyId || invoice.company_id == null) {
+        throw new Error("CUSTOMER_PORTAL_PAYMENT_COMPANY_MISMATCH");
+      }
+    } else if (mode === "central") {
+      throw new Error("CUSTOMER_PORTAL_CENTRAL_SALES_ONLY");
+    }
     const locked = await tx.execute(sql`
       SELECT
         p.*,
@@ -46,6 +69,26 @@ export async function confirmCustomerPortalPayment(
     `);
     const payment = (locked.rows as any[])[0];
     if (!payment) throw new Error("Payment not found");
+    if (payment.ref_kind !== ref.ref_kind || Number(payment.ref_id) !== Number(ref.ref_id) ||
+        (payment.company_id != null && Number(payment.company_id) !== input.companyId)) {
+      throw new Error("CUSTOMER_PORTAL_PAYMENT_REFERENCE_MISMATCH");
+    }
+    // The shared enum is paylabs even for portal manual reservations. Do not
+    // overwrite manual evidence provenance through the provider path.
+    if (payment.raw?.source === "customer_portal" &&
+        typeof payment.raw?.idempotencyKey === "string" &&
+        payment.provider_merchant_trade_no === payment.raw.idempotencyKey &&
+        payment.provider_order_id === `portal-${payment.ref_id}-${payment.raw.idempotencyKey}` &&
+        payment.payment_url == null) {
+      throw new Error("CUSTOMER_PORTAL_MANUAL_PAYMENT_REQUIRES_PORTAL_REVIEW");
+    }
+    if (payment.status !== "pending" && payment.status !== "paid") {
+      throw new Error("CUSTOMER_PORTAL_TERMINAL_PAYMENT_REQUIRES_REVIEW");
+    }
+    if (input.providerReference != null &&
+        input.providerReference !== payment.provider_merchant_trade_no) {
+      throw new Error("CUSTOMER_PORTAL_PROVIDER_REFERENCE_MISMATCH");
+    }
 
     const firstPaidTransition = payment.status !== "paid";
     const paidAt = payment.paid_at ?? input.confirmedAt ?? new Date();
@@ -53,6 +96,25 @@ export async function confirmCustomerPortalPayment(
     const paymentMethod = input.paymentMethod ?? payment.payment_method ?? null;
     const raw = input.raw === undefined ? payment.raw : input.raw;
 
+    // Central mode owns both the paid transition and exact AR update.
+    // Legacy/shadow retain their existing legacy accounting owner.
+    let nextAr: ReturnType<typeof reconcileCustomerPortalAr> | null = null;
+    if (mode === "central") {
+      if (!invoice || payment.company_id == null ||
+          invoice.invoice_status !== "invoiced" ||
+          !["confirmed", "done", "completed"].includes(invoice.status)) {
+        throw new Error("CUSTOMER_PORTAL_INVOICE_NOT_PAYABLE");
+      }
+      const result = await tx.execute(sql`
+        SELECT coalesce(sum(amount) FILTER (WHERE status='paid'),0) AS paid,
+               coalesce(sum(amount) FILTER (WHERE status='pending'),0) AS reserved,
+               count(*) FILTER (WHERE status IN ('paid','pending') AND
+                 (amount IS NULL OR amount <= 0 OR amount <> trunc(amount,2)
+                   OR company_id IS DISTINCT FROM ${input.companyId})) AS invalid_amounts
+          FROM payments WHERE ref_kind='sales' AND ref_id=${invoice.id}
+      `);
+      nextAr = reconcileCustomerPortalAr(invoice, (result.rows as any[])[0], payment.amount, firstPaidTransition);
+    }
     if (firstPaidTransition) {
       await tx.execute(sql`
         UPDATE payments
@@ -74,9 +136,31 @@ export async function confirmCustomerPortalPayment(
       `);
     }
 
+    if (firstPaidTransition && nextAr) {
+      await tx.execute(sql`
+        UPDATE sales_documents
+           SET amount_paid=${nextAr.amountPaid}, payment_status=${nextAr.status}::sales_payment_status,
+               updated_at=NOW()
+         WHERE id=${invoice.id} AND company_id=${input.companyId}
+      `);
+    }
+
     const correlationId = customerPortalPaymentCorrelation(input.paymentId);
     let financeEventId: number | null = null;
-    if (getCustomerPortalFinanceMode() !== "legacy") {
+    if (mode !== "legacy" && !firstPaidTransition) {
+      // Never synthesize a new finance event from a historical paid row.
+      const existing = await tx.execute(sql`
+        SELECT id FROM customer_payment_finance_events
+         WHERE source_project='customer_portal' AND source_payment_id=${input.paymentId}
+           AND event_type='payment_confirmed' AND company_id=${input.companyId}
+           AND correlation_id=${correlationId}
+      `);
+      financeEventId = Number((existing.rows as any[])[0]?.id ?? 0) || null;
+      if (mode === "central" && financeEventId == null) {
+        throw new Error("CUSTOMER_PORTAL_PAID_EVENT_MISSING_REQUIRES_REVIEW");
+      }
+    }
+    if (mode !== "legacy" && firstPaidTransition) {
       const event = await tx.execute(sql`
         INSERT INTO customer_payment_finance_events (
           source_project, source_payment_id, event_type, correlation_id,
