@@ -5,6 +5,7 @@ import { postCustomerPortalSalesInvoiceAtomic, type AtomicPostingClient } from "
 import { resolveFinanceProjectConfigWithClient } from "./financeProjectConfigResolver.js";
 import { settleCustomerPortalPayment } from "./customerPortalSettlementAdapter.js";
 import { withCustomerPortalFinanceSavepoint } from "./customerPortalFinanceSavepoint.js";
+import { loadCustomerPortalNetTotals } from "./customerPortalNetTotals.js";
 import { reconcileCustomerPortalAr } from "./customerPortalArContract.js";
 
 type QueryClient = Pick<pg.Pool, "query">;
@@ -101,16 +102,10 @@ export async function processCustomerPortalFinance(options: {
           e.currency !== "IDR") {
         throw manualReview("company ownership mismatch");
       }
-      const totals = await client.query(`
-        SELECT coalesce(sum(amount) FILTER (WHERE status='paid'),0) AS paid,
-               coalesce(sum(amount) FILTER (WHERE status='pending'),0) AS reserved,
-               count(*) FILTER (WHERE status IN ('paid','pending') AND
-                 (amount IS NULL OR amount <= 0 OR amount <> trunc(amount,2) OR company_id IS DISTINCT FROM $2)) AS invalid_amounts
-          FROM payments WHERE ref_kind='sales' AND ref_id=$1
-      `,[e.sales_document_id,e.company_id]);
+      const totals = await loadCustomerPortalNetTotals(client,Number(e.sales_document_id),Number(e.company_id));
       try {
         reconcileCustomerPortalAr({grand_total:e.grand_total,amount_paid:e.amount_paid,payment_status:e.invoice_payment_status},
-          totals.rows[0],e.payment_amount,false);
+          totals,e.payment_amount,false);
       } catch {
         throw manualReview("AR balance requires reconciliation");
       }

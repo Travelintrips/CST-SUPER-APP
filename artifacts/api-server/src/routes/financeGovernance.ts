@@ -5,7 +5,9 @@
 
 import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
-import { db } from "@workspace/db";
+import { db, pool } from "@workspace/db";
+import { getSessionId } from "../lib/auth.js";
+import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund } from "../lib/customerPortalFinanceOwner.js";
 import { sql } from "drizzle-orm";
 import { logger } from "../lib/logger.js";
 import { requireClerkUser } from "../lib/requireAdmin.js";
@@ -43,6 +45,48 @@ router.use(requireLedgerRole(FINANCE_READ_ROLES));
 
 // Inject audit context
 router.use(financeAuditMiddleware);
+
+// CP-019C: separately gated source-only owner actions. Uses the existing
+// internal-session and Finance role middleware above; does not mint a session,
+// request/change OTP, or accept an actor/company/config from client payload.
+router.post("/customer-portal/reconcile",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {paymentId,mutationId}=req.body??{};
+  const u=req.user;
+  const context={userId:u?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await approveAndReconcileCustomerPortal(client,context,paymentId,mutationId);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    logger.warn({code:msg.startsWith("CP019C_OWNER_AUTHORIZATION")?"CP019C_AUTH":"CP019C_REVIEW"},"Customer Portal reconcile rejected");
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019C_RECONCILE_REJECTED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/refund-reconcile",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {paymentId,mutationId,refundReference}=req.body??{};
+  const u=req.user;
+  const context={userId:u?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await reconcileCustomerPortalRefund(client,context,paymentId,mutationId,refundReference);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    logger.warn({code:msg.startsWith("CP019C_OWNER_AUTHORIZATION")?"CP019C_AUTH":"CP019C_REVIEW"},"Customer Portal refund reconciliation rejected");
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019C_REFUND_REJECTED"});
+  }finally{client.release()}
+});
 
 // ── FASE 1: Maker-Checker Approval ───────────────────────────────────────────
 

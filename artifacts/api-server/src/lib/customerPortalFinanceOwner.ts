@@ -1,0 +1,171 @@
+import type pg from "pg";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { resolveFinanceProjectConfigWithClient } from "./financeProjectConfigResolver.js";
+import { getCustomerPortalFinanceMode } from "./financeBoundary.js";
+import { approveCustomerPortalSettlementEvidence,settleCustomerPortalPayment,type CustomerPortalSettlementInput } from "./customerPortalSettlementAdapter.js";
+import { processCustomerPortalFinance } from "./customerPortalFinanceConsumer.js";
+import { postCustomerPortalRefundAtomic,type AtomicPostingClient } from "./accounting.js";
+import { loadCustomerPortalNetTotals } from "./customerPortalNetTotals.js";
+import { reconcileCustomerPortalAr } from "./customerPortalArContract.js";
+
+type Client=pg.PoolClient;
+type OwnerContext={userId:string;sessionId:string;internal:boolean;companyId:number;origin:string};
+const deny=()=>{throw Error("CP019C_OWNER_AUTHORIZATION_REQUIRED")};
+const invalid=(reason:string)=>{throw Error("CP019C_REVIEW_REQUIRED: "+reason)};
+const int=(x:unknown)=>typeof x==="number"&&Number.isSafeInteger(x)&&x>0;
+const token=(x:unknown):x is string=>typeof x==="string"&&/^[A-Za-z0-9_-]{4,160}$/.test(x);
+export function customerPortalOwnerActionsEnabled(){
+  return process.env.APP_ENV==="development" && process.env.NODE_ENV!=="production" && !process.env.REPLIT_DEPLOYMENT &&
+    getCustomerPortalFinanceMode()==="central" && process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS==="enabled" &&
+    !!process.env.CUSTOMER_PORTAL_FINANCE_OWNER_USER_ID && !!process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ORIGIN;
+}
+/** Uses existing internal session, not a new login/OTP mechanism. Rejects
+ * cached/non-persisted sessions, body-supplied actor, non-owner admin and
+ * unrestricted-company fallback. This feature is absent by default. */
+async function requireOwner(client:Client,c:OwnerContext){
+  if(!customerPortalOwnerActionsEnabled()||!c.internal||c.companyId!==1||
+     c.userId!==process.env.CUSTOMER_PORTAL_FINANCE_OWNER_USER_ID||
+     c.origin!==process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ORIGIN||!c.sessionId||!c.userId)deny();
+  await client.query("SAVEPOINT cp019c_transaction_check");
+  await client.query("RELEASE SAVEPOINT cp019c_transaction_check");
+  const r=await client.query(`SELECT u.id FROM users u JOIN sessions s ON s.sess->'user'->>'id'=u.id
+    WHERE u.id=$1 AND s.sid=$2 AND s.expire>NOW() AND u.role::text='admin' AND u.company_id=1
+      AND (NOT EXISTS(SELECT 1 FROM user_allowed_companies a WHERE a.user_id=u.id)
+        OR EXISTS(SELECT 1 FROM user_allowed_companies a WHERE a.user_id=u.id AND a.company_id=1))
+    FOR SHARE OF u,s`,[c.userId,c.sessionId]);
+  if(r.rows.length!==1)deny();
+}
+async function lockInput(client:Client,paymentId:number){
+  if(!int(paymentId))invalid("payment id invalid");
+  // Same lock order as the actual central consumer. Never claim an unrelated event.
+  await client.query(`INSERT INTO customer_finance_processing(source_project,source_payment_id,event_type,correlation_id)
+    SELECT source_project,source_payment_id,event_type,correlation_id FROM customer_payment_finance_events
+    WHERE source_project='customer_portal' AND event_type='payment_confirmed' AND source_payment_id=$1 ON CONFLICT DO NOTHING`,[paymentId]);
+  const processing=await client.query(`SELECT * FROM customer_finance_processing WHERE source_project='customer_portal'
+    AND event_type='payment_confirmed' AND source_payment_id=$1 FOR UPDATE`,[paymentId]);
+  if(processing.rows.length!==1)invalid("finance event processing missing");
+  const events=await client.query(`SELECT * FROM customer_payment_finance_events WHERE source_project='customer_portal'
+    AND event_type='payment_confirmed' AND source_payment_id=$1`,[paymentId]);
+  const e=events.rows[0];
+  if(events.rows.length!==1||!e||e.company_id!==1||e.currency!=="IDR"||!int(e.sales_document_id)||
+    !token(e.provider_reference)||!e.payment_method||!e.payment_provider||!e.paid_at)invalid("event identity invalid");
+  const d=await client.query("SELECT * FROM sales_documents WHERE id=$1 FOR UPDATE",[e.sales_document_id]);
+  const p=await client.query("SELECT * FROM payments WHERE id=$1 FOR UPDATE",[paymentId]);
+  const doc=d.rows[0],payment=p.rows[0];
+  if(d.rows.length!==1||p.rows.length!==1||doc.company_id!==1||payment.company_id!==1||
+     doc.invoice_status!=="invoiced"||!["confirmed","done","completed"].includes(doc.status)||
+     payment.ref_kind!=="sales"||payment.ref_id!==doc.id||payment.status!=="paid"||Number(payment.amount)!==Number(e.amount))
+     invalid("invoice or payment identity invalid");
+  const date=new Date(e.paid_at).toISOString().slice(0,10);
+  const config=await resolveFinanceProjectConfigWithClient(client,{projectCode:"customer_portal",companyId:1,
+    paymentMethod:e.payment_method,providerCode:e.payment_provider,effectiveDate:date});
+  const input:CustomerPortalSettlementInput={paymentId,companyId:1,providerCode:e.payment_provider,
+    providerReference:e.provider_reference,settlementDate:date,grossAmount:Number(e.amount),config};
+  return {input,doc,payment,processing:processing.rows[0]};
+}
+/** Approve exact bank evidence then invoke real single-event consumer in the
+ * same caller transaction. No scheduler, worker, provider, or payment API. */
+export async function approveAndReconcileCustomerPortal(client:Client,c:OwnerContext,paymentId:number,mutationId:number){
+  await requireOwner(client,c);
+  if(!int(mutationId))invalid("mutation id invalid");
+  const {input,processing}=await lockInput(client,paymentId);
+  if(processing.status==="posted"){
+    const prior=await client.query(`SELECT b.canonical_bank_mutation_id FROM customer_portal_settlement_batches b
+      JOIN customer_portal_settlement_items i ON i.settlement_id=b.id WHERE i.payment_id=$1 AND b.company_id=1`,[paymentId]);
+    if(prior.rows.length!==1||prior.rows[0].canonical_bank_mutation_id!==mutationId)invalid("replay mutation mismatch");
+    const replay=await settleCustomerPortalPayment(client,input);
+    return {status:"posted",replayed:true,journalEntryId:replay.journalEntryId};
+  }
+  await approveCustomerPortalSettlementEvidence(client,input,mutationId,c.userId);
+  const result=await processCustomerPortalFinance({client,sourcePaymentIds:[paymentId],limit:1,useSavepoints:true});
+  if(result.posted!==1||result.claimed!==1)invalid("selected payment did not post; rollback required");
+  const settled=await client.query(`SELECT b.settlement_journal_id FROM customer_portal_settlement_batches b
+    JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
+    WHERE i.payment_id=$1 AND b.company_id=1 AND b.canonical_bank_mutation_id=$2 AND b.status='reconciled'`,[paymentId,mutationId]);
+  if(settled.rows.length!==1||!settled.rows[0].settlement_journal_id)invalid("settlement result missing");
+  return {status:"posted",replayed:false,journalEntryId:settled.rows[0].settlement_journal_id};
+}
+
+/** Record an externally executed full refund only after exact independent bank
+ * debit evidence. This never dispatches money, changes original paid status,
+ * credits revenue/PPN, or cancels the invoice. */
+export async function reconcileCustomerPortalRefund(client:Client,c:OwnerContext,paymentId:number,mutationId:number,refundReference:string){
+  await requireOwner(client,c);
+  if(!int(mutationId)||!token(refundReference))invalid("refund identity invalid");
+  const {input,doc,processing}=await lockInput(client,paymentId);
+  if(processing.status!=="posted"||refundReference===input.providerReference)invalid("original settlement required");
+  const b=await client.query(`SELECT b.*,i.gross_amount AS item_gross,i.status AS item_status,
+      ae.status AS journal_status,ae.source_module,ae.source_event_id
+    FROM customer_portal_settlement_batches b JOIN customer_portal_settlement_items i ON i.settlement_id=b.id
+    JOIN accounting_entries ae ON ae.id=b.settlement_journal_id
+    WHERE i.payment_id=$1 AND b.company_id=1 AND ae.company_id=1 FOR UPDATE OF b,i`,[paymentId]);
+  const receipt=b.rows[0];
+  if(b.rows.length!==1||receipt.status!=="reconciled"||receipt.item_status!=="active"||receipt.journal_status!=="posted"||
+    receipt.source_module!=="customer_portal"||receipt.source_event_id!==`customer_portal:payment:${paymentId}:bank_mutation:${receipt.canonical_bank_mutation_id}`||
+    Number(receipt.item_gross)!==input.grossAmount||Number(receipt.gross_amount)!==input.grossAmount||
+    Number(receipt.bank_account_id)!==input.config.bankAccountId||receipt.provider_code!==input.providerCode)invalid("original canonical settlement mismatch");
+  const mres=await client.query(`SELECT m.*,m.transaction_date::text AS bank_date,i.id AS original_id,
+    i.description AS original_description,i.unique_key AS original_key,i.credit AS original_credit,i.debit AS original_debit,
+    i.bank_account_id AS original_account,i.transaction_date::text AS original_date,i.status AS original_status,
+    i.journal_entry_id AS original_journal,i.linked_transaction_id AS original_linked_id,i.linked_transaction_type AS original_linked_type,
+    b.company_id AS batch_company
+    FROM bank_mutations m JOIN bank_mutation_imports i ON i.id=m.import_row_id AND i.import_batch_id=m.import_batch_id
+    JOIN bank_mutation_import_batches b ON b.id=i.import_batch_id WHERE m.id=$1 FOR UPDATE OF m,i,b`,[mutationId]);
+  const m=mres.rows[0];
+  const tokens=String(m?.original_description??"").split(/[^A-Za-z0-9_-]+/);
+  const receiptDate=new Date(receipt.settlement_date).toISOString().slice(0,10);
+  if(mres.rows.length!==1||!m||m.source!=="bank_import"||m.company_id!==1||m.batch_company!==1||
+    m.bank_account_id!==input.config.bankAccountId||m.original_account!==input.config.bankAccountId||
+    m.direction!=="OUT"||m.original_credit==null||m.original_debit==null||Number(m.credit_amount)!==0||Number(m.original_credit)!==0||
+    Number(m.debit_amount)!==input.grossAmount||Number(m.original_debit)!==input.grossAmount||Number(m.amount)!==input.grossAmount||
+    !m.original_key||m.original_key!==m.mutation_key||!m.bank_date||m.bank_date!==m.original_date||m.bank_date<receiptDate||
+    ["REJECTED","DUPLICATE"].includes(m.original_status)||!tokens.includes(input.providerReference!)||!tokens.includes(refundReference))
+    invalid("independent outgoing bank evidence mismatch");
+  const prior=await client.query(`SELECT * FROM customer_portal_payment_refunds
+    WHERE payment_id=$1 OR bank_mutation_id=$2 OR refund_reference=$3 FOR UPDATE`,[paymentId,mutationId,refundReference]);
+  const r=prior.rows[0];
+  const args={companyId:1,paymentId,mutationId,bankAccountId:input.config.bankAccountId,
+    bankCoaId:input.config.accountIds.RECEIVING_BANK??0,amount:input.grossAmount,bankDate:m.bank_date,
+    actor:c.userId,refundReference,providerCode:input.providerCode};
+  if(r){
+    if(prior.rows.length!==1||r.payment_id!==paymentId||r.bank_mutation_id!==mutationId||r.refund_reference!==refundReference||
+      r.company_id!==1||r.sales_document_id!==doc.id||Number(r.amount)!==input.grossAmount||
+      r.owner_id!==c.userId||m.journal_entry_id!==r.journal_entry_id||m.original_journal!==r.journal_entry_id||
+      m.linked_transaction_type!=="customer_portal_refund"||m.linked_transaction_id!==paymentId||
+      m.original_linked_type!=="customer_portal_refund"||m.original_linked_id!==paymentId||
+      m.status!=="approved"||!m.accounting_posted)invalid("refund replay conflict");
+    const jid=await postCustomerPortalRefundAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
+    if(jid!==r.journal_entry_id)invalid("refund journal replay conflict");
+    return {status:"refunded",replayed:true,journalEntryId:jid};
+  }
+  if(m.journal_entry_id!=null||m.original_journal!=null||m.accounting_posted===true||m.linked_transaction_id!=null||
+    m.original_linked_id!=null||m.approved_at||m.approved_by||!["unmatched","matched","auto_matched"].includes(m.status))
+    invalid("outgoing bank mutation already used");
+  const matches=await client.query(`SELECT id FROM bank_reconciliation_matches WHERE mutation_id=$1
+    AND status IN ('candidate','matched','approved') FOR UPDATE`,[mutationId]);
+  if(matches.rows.length)invalid("outgoing bank mutation already matched");
+  const totals=await loadCustomerPortalNetTotals(client,doc.id,1);
+  reconcileCustomerPortalAr(doc,totals,input.grossAmount,false);
+  if(Number(totals.reserved)!==0)invalid("pending reservations require review");
+  const journalEntryId=await postCustomerPortalRefundAtomic(drizzle(client) as unknown as AtomicPostingClient,args);
+  await client.query(`INSERT INTO customer_portal_payment_refunds(payment_id,company_id,sales_document_id,bank_mutation_id,
+    refund_reference,amount,journal_entry_id,owner_id,bank_date) VALUES($1,1,$2,$3,$4,$5,$6,$7,$8)`,
+    [paymentId,doc.id,mutationId,refundReference,input.grossAmount,journalEntryId,c.userId,m.bank_date]);
+  const updated=await client.query(`UPDATE sales_documents SET amount_paid=amount_paid-$2,
+    payment_status=(CASE WHEN amount_paid-$2=0 THEN 'unpaid' ELSE 'partial' END)::sales_payment_status,updated_at=NOW()
+    WHERE id=$1 AND company_id=1 AND amount_paid>=$2 RETURNING amount_paid,payment_status`,[doc.id,input.grossAmount]);
+  if(updated.rows.length!==1)invalid("AR refund update failed");
+  const net=await loadCustomerPortalNetTotals(client,doc.id,1);
+  if(Number(net.invalid_amounts)!==0||Number(net.paid)!==Number(updated.rows[0].amount_paid))invalid("refund AR mismatch");
+  await client.query(`INSERT INTO bank_reconciliation_matches(mutation_id,candidate_type,candidate_source,candidate_id,status,amount_match,order_id_match,match_reason)
+    VALUES($1,'customer_portal_refund','public.payments',$2,'approved',true,true,'Owner-approved independent refund debit')`,[mutationId,paymentId]);
+  await client.query(`UPDATE bank_mutations SET status='approved',accounting_posted=true,journal_entry_id=$2,approved_by=$4,approved_at=NOW(),
+    reconciliation_status='MATCHED',linked_transaction_type='customer_portal_refund',linked_transaction_id=$3,updated_at=NOW() WHERE id=$1`,
+    [mutationId,journalEntryId,paymentId,c.userId]);
+  await client.query(`UPDATE bank_mutation_imports SET status='IMPORTED',journal_entry_id=$2,reconciliation_status='MATCHED',
+    linked_transaction_type='customer_portal_refund',linked_transaction_id=$3 WHERE id=$1`,[m.original_id,journalEntryId,paymentId]);
+  await client.query(`INSERT INTO bank_reconciliation_audit(mutation_id,action,actor,meta)
+    VALUES($1,'CUSTOMER_PORTAL_REFUND_RECONCILED',$2,jsonb_build_object('payment_id',$3::int,'journal_id',$4::int,'refund_reference',$5::text))`,
+    [mutationId,c.userId,paymentId,journalEntryId,refundReference]);
+  return {status:"refunded",replayed:false,journalEntryId};
+}

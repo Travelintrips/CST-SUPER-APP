@@ -1795,6 +1795,37 @@ export async function postCustomerPortalSettlementAtomic(
   return e.id;
 }
 
+/** Refund of a previously settled receipt: reopen AR, credit actual bank debit.
+ * Keep invoice revenue/tax and original receipt/fee immutable. Only the
+ * owner transaction may invoke this canonical bank-mutation source. */
+export async function postCustomerPortalRefundAtomic(client:AtomicPostingClient,args:{
+  companyId:number;paymentId:number;mutationId:number;bankAccountId:number;bankCoaId:number;
+  amount:number;bankDate:string;actor:string;refundReference:string;providerCode:string;
+}):Promise<number>{
+  const companyId=requireAccountingCompanyId(args.companyId);
+  if(companyId!==1||![args.paymentId,args.mutationId,args.bankAccountId,args.bankCoaId].every(x=>Number.isSafeInteger(x)&&x>0)||
+     !args.actor.trim()||!args.refundReference.trim()||!Number.isFinite(args.amount)||args.amount<=0||round2(args.amount)!==args.amount)throw Error("CUSTOMER_PORTAL_REFUND_INVALID");
+  const date=new Date(`${args.bankDate}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.bankDate)throw Error("CUSTOMER_PORTAL_REFUND_DATE_INVALID");
+  const s=await client.execute(sql`SELECT ar_account_id,bank_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE`);
+  const st=s.rows[0] as {ar_account_id:number;bank_journal_id:number}|undefined;
+  if(s.rows.length!==1||!st?.ar_account_id||!st.bank_journal_id||st.ar_account_id===args.bankCoaId)throw Error("BLOCKED_CONFIG_REFUND_SETTINGS");
+  const coa=await client.execute(sql`SELECT id FROM chart_of_accounts WHERE company_id=${companyId} AND type='asset'
+     AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${st.ar_account_id},${args.bankCoaId}) FOR SHARE`);
+  if(coa.rows.length!==2)throw Error("BLOCKED_CONFIG_REFUND_COA");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${st.bank_journal_id} AND company_id=${companyId} AND is_active AND type='bank' FOR SHARE`);
+  if(j.rows.length!==1)throw Error("BLOCKED_CONFIG_REFUND_JOURNAL");
+  // Existing bank_reconciliation source + mutation identity prevents generic
+  // posting of another journal for the same outgoing bank debit.
+  const e=await _postEntryCore(client,{source:"bank_reconciliation",sourceId:args.mutationId,
+    sourceModule:"customer_portal",sourceEventId:`customer_portal:refund:${args.paymentId}:bank_mutation:${args.mutationId}`,
+    companyId,journalId:st.bank_journal_id,date,ref:`CP-REFUND-${args.paymentId}`,description:`Refund receipt ${args.refundReference}`,
+    paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,
+    lines:[{accountId:st.ar_account_id,debit:args.amount,credit:0,description:"Customer Portal refund: reopen AR"},
+      {accountId:args.bankCoaId,debit:0,credit:args.amount,description:"Actual outgoing refund"}]},"BNK","posted",true);
+  return e.id;
+}
+
 /**
  * Reverse only an unpaid Customer Portal invoice. A receipt or pending payment
  * requires its own approved refund/reconciliation, not a sales reversal.

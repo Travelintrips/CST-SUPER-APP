@@ -37,7 +37,7 @@ export type ApprovedReconciliationMatchIdentity = {
 export function assertGenericPostAllowed(
   match: ApprovedReconciliationMatchIdentity | null | undefined,
 ): void {
-  if (match?.candidate_type === "customer_portal_payment") {
+  if ((match?.candidate_type === "customer_portal_payment" || match?.candidate_type === "customer_portal_refund")) {
     throw new GenericPostGuardError(
       GENERIC_POST_GUARD_CODES.CANONICAL_SETTLEMENT_APPROVAL_REQUIRED,
       "Customer Portal settlement must use the dedicated accounting owner; generic posting/approval denied.",
@@ -81,7 +81,7 @@ export function assertGenericPostAllowed(
 export function assertGenericApprovalAllowed(
   match: ApprovedReconciliationMatchIdentity | null | undefined,
 ): void {
-  if (match?.candidate_type === "customer_portal_payment") {
+  if ((match?.candidate_type === "customer_portal_payment" || match?.candidate_type === "customer_portal_refund")) {
     throw new GenericPostGuardError(
       GENERIC_POST_GUARD_CODES.CANONICAL_SETTLEMENT_APPROVAL_REQUIRED,
       "Customer Portal settlement must use the dedicated accounting owner; generic posting/approval denied.",

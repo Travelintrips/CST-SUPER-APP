@@ -15,6 +15,8 @@ const {getTableColumns}=require("drizzle-orm");
 const repo=fileURLToPath(new URL("../../../",import.meta.url));
 const accounting=resolve(repo,"artifacts/api-server/src/lib/accounting.ts");
 const adapter=resolve(repo,"artifacts/api-server/src/lib/customerPortalSettlementAdapter.ts");
+const owner=resolve(repo,"artifacts/api-server/src/lib/customerPortalFinanceOwner.ts");
+const lib=dirname(owner);
 const schema=resolve(repo,"lib/db/src/schema/accounting.ts");
 const currency=resolve(repo,"artifacts/api-server/src/lib/currencyTolerance.ts");
 const connectionString="postgresql://cp019b_fixture:cp019b-fixture-only@127.0.0.1:55433/cp019b_fixture";
@@ -31,6 +33,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       stdin:{contents:
         "export {postCustomerPortalSalesInvoiceAtomic,postCustomerPortalInvoiceReversalAtomic} from "+JSON.stringify(accounting)+";\n"+
         "export {settleCustomerPortalPayment,approveCustomerPortalSettlementEvidence} from "+JSON.stringify(adapter)+";\n"+
+        "export {approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,customerPortalOwnerActionsEnabled} from "+JSON.stringify(owner)+";\n"+
         "export {accountingEntriesTable,accountingEntryLinesTable} from "+JSON.stringify(schema)+";",
         resolveDir:repo,sourcefile:"cp019b-test-entry.ts",loader:"ts"},
       bundle:true,platform:"node",format:"esm",packages:"external",outfile:output,
@@ -40,6 +43,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         b.onResolve({filter:/^\.\/logger\.js$/},()=>({path:"logger",namespace:"fixture"}));
         b.onResolve({filter:/^\.\/currencyTolerance\.js$/},()=>({path:currency}));
         b.onResolve({filter:/^\.\/accounting\.js$/},()=>({path:accounting}));
+        b.onResolve({filter:/^\.\/(financeBoundary|customerPortalFinanceConsumer|customerPortalSettlementAdapter|customerPortalNetTotals|customerPortalArContract|customerPortalFinanceSavepoint|financeProjectConfigResolver)\.js$/},args=>({path:resolve(lib,args.path.replace(/\.js$/,".ts"))}));
         b.onResolve({filter:/^\./},args=>args.importer===accounting?{path:args.path,external:true}:null);
         b.onLoad({filter:/.*/,namespace:"fixture"},args=>{
           if(args.path==="db")return {contents:
@@ -51,7 +55,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         });
       }}],
     });
-    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
+    const {postCustomerPortalSalesInvoiceAtomic:post,postCustomerPortalInvoiceReversalAtomic:reverse,settleCustomerPortalPayment:settle,approveCustomerPortalSettlementEvidence:approve,approveAndReconcileCustomerPortal:ownerApprove,reconcileCustomerPortalRefund:ownerRefund,customerPortalOwnerActionsEnabled:enabled,accountingEntriesTable,accountingEntryLinesTable}=await import(pathToFileURL(output).href);
     await client.connect();
     assert.deepEqual((await client.query("select current_database() as db,current_user as owner")).rows[0],{db:"cp019b_fixture",owner:"cp019b_fixture"});
     await client.query("BEGIN");
@@ -191,8 +195,113 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
       {account_id:11,balance:"0.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"97.50"},{account_id:16,balance:"2.50"}
     ]);
     assert.equal(await count("accounting_entries"),5);
-    await client.query("ROLLBACK");
     console.log("CP019B_ACTUAL_BANK_EVIDENCE_DP_FINAL_AR_GL_ROLLBACK_PASS");
+    // CP-019C exercises real owner service, actual consumer and canonical posting.
+    // Only fixture-specific config SQL is supplied; no real resolver/DB credentials.
+    await client.query(`
+      CREATE TYPE pg_temp.sales_payment_status AS ENUM ('unpaid','partial','paid');
+      ALTER TABLE sales_documents ADD COLUMN payment_status pg_temp.sales_payment_status DEFAULT 'unpaid',
+        ADD COLUMN invoice_status text DEFAULT 'invoiced',ADD COLUMN total_amount numeric DEFAULT 90,
+        ADD COLUMN tax_amount numeric DEFAULT 10,ADD COLUMN grand_total numeric DEFAULT 100,
+        ADD COLUMN customer_name text DEFAULT 'CP019C fixture',ADD COLUMN invoice_date date DEFAULT '2026-12-21',
+        ADD COLUMN updated_at timestamptz;
+      ALTER TABLE customer_finance_processing ADD COLUMN correlation_id text,
+        ADD COLUMN attempts int DEFAULT 0,ADD COLUMN processed_at timestamptz,
+        ALTER COLUMN available_at SET DEFAULT NOW(),ADD UNIQUE(source_project,source_payment_id,event_type);
+      ALTER TABLE customer_payment_finance_events ADD COLUMN sales_document_id int,
+        ADD COLUMN payment_method text DEFAULT 'qris',ADD COLUMN paid_at timestamptz DEFAULT '2026-12-21T00:00:00Z',
+        ADD COLUMN correlation_id text,ADD COLUMN product_scope text DEFAULT 'goods',ADD COLUMN service_scope text,
+        ADD COLUMN tax_rule_id int DEFAULT 44,ADD COLUMN tax_rate numeric DEFAULT .1,ADD COLUMN tax_treatment text DEFAULT 'exclusive',
+        ADD COLUMN tax_amount numeric DEFAULT 10;
+      CREATE TEMP TABLE users(id text primary key,role text,company_id int);
+      CREATE TEMP TABLE sessions(sid text primary key,sess jsonb,expire timestamptz);
+      CREATE TEMP TABLE user_allowed_companies(user_id text,company_id int);
+      INSERT INTO users VALUES('owner-fixture','admin',1),('other-admin','admin',1),('wrong-company','admin',2);
+      INSERT INTO sessions VALUES('owner-session','{"user":{"id":"owner-fixture"}}',NOW()+INTERVAL '1 hour'),
+        ('other-session','{"user":{"id":"other-admin"}}',NOW()+INTERVAL '1 hour'),
+        ('expired-session','{"user":{"id":"owner-fixture"}}',NOW()-INTERVAL '1 hour');
+      CREATE TEMP TABLE customer_portal_payment_refunds(payment_id int primary key REFERENCES payments(id),
+        company_id int CHECK(company_id=1),sales_document_id int REFERENCES sales_documents(id),
+        bank_mutation_id int unique REFERENCES bank_mutations(id),refund_reference text unique NOT NULL,
+        amount numeric(14,2) CHECK(amount>0),journal_entry_id int unique REFERENCES accounting_entries(id),
+        owner_id text,bank_date date);
+      CREATE FUNCTION public.resolve_customer_portal_finance_config(int,text,text,date) RETURNS TABLE(
+        config_id int,config_version int,payment_config_id int,tax_mapping_id int,effective_configuration_identity text,
+        tax_rule_id int,tax_rate numeric,tax_direction text,bank_account_id int,bank_account_number text,bank_name text,
+        currency_code text,settlement_delay_business_days int,mdr_rate numeric,fixed_provider_fee numeric,fee_tax_rate numeric,fee_tax_inclusive boolean,
+        receiving_bank_coa_id int,revenue_coa_id int,tax_output_coa_id int,mdr_expense_coa_id int
+      ) LANGUAGE sql AS $ SELECT 4,1,2,3,'fixture',44,.1,'output',8,'fixture','fixture','IDR',1,.025,0::numeric,0::numeric,false,15,12,13,16 WHERE $1=1 AND $2='qris' AND $3='fixture' $;
+      INSERT INTO sales_documents(id,company_id,doc_number,amount_paid,status,payment_status) VALUES(904,1,'CP019C-OWNER',100,'confirmed','paid');
+      INSERT INTO payments VALUES(405,1,'sales',904,'paid',40),(406,1,'sales',904,'paid',60);
+      INSERT INTO customer_payment_finance_events(source_payment_id,company_id,source_project,event_type,payment_provider,provider_reference,amount,currency,sales_document_id,correlation_id)
+        VALUES(405,1,'customer_portal','payment_confirmed','fixture','PAYREF-405',40,'IDR',904,'CP405'),
+              (406,1,'customer_portal','payment_confirmed','fixture','PAYREF-406',60,'IDR',904,'CP406');
+      INSERT INTO bank_mutation_imports(id,import_batch_id,transaction_date,unique_key,description,credit,debit,bank_account_id,status) VALUES
+        (105,77,'2026-12-22','BANK-105','Settlement PAYREF-405',39,0,8,'DRAFT'),
+        (106,77,'2026-12-23','BANK-106','Settlement PAYREF-406',58.5,0,8,'DRAFT'),
+        (107,77,'2026-12-24','BANK-107','Refund PAYREF-405 REFUND-405',0,40,8,'DRAFT'),
+        (108,77,'2026-12-24','BANK-108','Refund PAYREF-406 WRONG-REF',0,60,8,'DRAFT'),
+        (109,77,'2026-12-24','BANK-109','Refund PAYREF-406 REFUND-406',0,60,8,'DRAFT');
+      INSERT INTO bank_mutations(id,company_id,bank_account_id,transaction_date,credit_amount,debit_amount,amount,direction,mutation_key,source,import_batch_id,import_row_id,status) VALUES
+        (205,1,8,'2026-12-22',39,0,39,'IN','BANK-105','bank_import',77,105,'unmatched'),
+        (206,1,8,'2026-12-23',58.5,0,58.5,'IN','BANK-106','bank_import',77,106,'unmatched'),
+        (207,1,8,'2026-12-24',0,40,40,'OUT','BANK-107','bank_import',77,107,'unmatched'),
+        (208,1,8,'2026-12-24',0,60,60,'OUT','BANK-108','bank_import',77,108,'unmatched'),
+        (209,1,8,'2026-12-24',0,60,60,'OUT','BANK-109','bank_import',77,109,'unmatched');
+    `);
+    const context={userId:"owner-fixture",sessionId:"owner-session",internal:true,companyId:1,origin:"https://fixture.invalid"};
+    // Synthetic env only; never read real connection/env secrets.
+    process.env.APP_ENV="development";
+    process.env.CUSTOMER_PORTAL_FINANCE_MODE="central";
+    process.env.CUSTOMER_PORTAL_FINANCE_OWNER_USER_ID="owner-fixture";
+    process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ORIGIN="https://fixture.invalid";
+    delete process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS;
+    assert.equal(enabled(),false);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
+    process.env.CUSTOMER_PORTAL_FINANCE_OWNER_ACTIONS="enabled";
+    assert.equal(enabled(),true);
+    for(const bad of [{...context,userId:"other-admin",sessionId:"other-session"},{...context,sessionId:"expired-session"},
+      {...context,internal:false},{...context,companyId:2},{...context,origin:"https://wrong.invalid"},{...context,sessionId:"other-session"}]){
+      await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,bad,405,205)),/AUTHORIZATION_REQUIRED/);
+    }
+    await client.query("insert into user_allowed_companies values('owner-fixture',2)");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205)),/AUTHORIZATION_REQUIRED/);
+    await client.query("delete from user_allowed_companies where user_id='owner-fixture'");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,206)),/independent bank statement/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await ownerApprove(client,context,405,205);
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal((await client.query("select count(*)::int n from customer_finance_processing where source_payment_id=405")).rows[0].n,0);
+    assert.equal((await client.query("select journal_entry_id from bank_mutations where id=205")).rows[0].journal_entry_id,null);
+    const first=await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205));
+    assert.equal(first.status,"posted");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,405,205))).replayed,true);
+    const second=await withCustomerPortalFinanceSavepoint(client,()=>ownerApprove(client,context,406,206));
+    assert.equal(second.status,"posted");
+    const invoiceGL=(await client.query("select id from accounting_entries where source='sales_invoice' and source_id=904")).rows[0].id;
+    const bal=async(ids)=>(await client.query("select account_id,sum(debit-credit)::text as balance from accounting_entry_lines where entry_id=any($1::int[]) group by account_id order by account_id",[ids])).rows;
+    assert.equal((await bal([invoiceGL,first.journalEntryId,second.journalEntryId]))[0].balance,"0.00");
+    console.log("CP019C_OWNER_AUTH_REAL_CONSUMER_DP_FINAL_PASS");
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,406,208,"REFUND-406")),/independent outgoing/);
+    await assert.rejects(withCustomerPortalFinanceSavepoint(client,async()=>{
+      await ownerRefund(client,context,405,207,"REFUND-405");
+      await client.query("insert into accounting_entry_lines(entry_id,account_id,debit,credit) values(-999,11,1,0)");
+    }));
+    assert.equal(await count("customer_portal_payment_refunds"),0);
+    assert.equal((await client.query("select amount_paid::text a from sales_documents where id=904")).rows[0].a,"100");
+    const r1=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"));
+    assert.equal(r1.status,"refunded");
+    assert.equal((await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,405,207,"REFUND-405"))).replayed,true);
+    const r2=await withCustomerPortalFinanceSavepoint(client,()=>ownerRefund(client,context,406,209,"REFUND-406"));
+    assert.deepEqual((await client.query("select amount_paid::text a,payment_status::text s from sales_documents where id=904")).rows[0],{a:"0",s:"unpaid"});
+    assert.equal((await client.query("select count(*)::int n from payments where id in(405,406) and status='paid'")).rows[0].n,2);
+    assert.equal(await count("customer_portal_payment_refunds"),2);
+    assert.deepEqual(await bal([invoiceGL,first.journalEntryId,second.journalEntryId,r1.journalEntryId,r2.journalEntryId]),[
+      {account_id:11,balance:"100.00"},{account_id:12,balance:"-90.00"},{account_id:13,balance:"-10.00"},{account_id:15,balance:"-2.50"},{account_id:16,balance:"2.50"}
+    ]);
+    console.log("CP019C_FULL_REFUND_AR_GL_EVIDENCE_REPLAY_ROLLBACK_PASS");
+    await client.query("ROLLBACK");
   }finally{
     await client.query("ROLLBACK").catch(()=>{});
     await client.end().catch(()=>{});

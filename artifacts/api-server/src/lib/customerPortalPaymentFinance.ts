@@ -105,13 +105,20 @@ export async function confirmCustomerPortalPayment(
           !["confirmed", "done", "completed"].includes(invoice.status)) {
         throw new Error("CUSTOMER_PORTAL_INVOICE_NOT_PAYABLE");
       }
+      const installed = (await tx.execute(sql`SELECT to_regclass('customer_portal_payment_refunds') IS NOT NULL AS installed`)).rows[0]?.installed===true;
+      if (installed && !firstPaidTransition) {
+        const prior = await tx.execute(sql`SELECT payment_id FROM customer_portal_payment_refunds WHERE payment_id=${input.paymentId}`);
+        if(prior.rows.length) throw Error("CUSTOMER_PORTAL_PAYMENT_ALREADY_REFUNDED");
+      }
       const result = await tx.execute(sql`
-        SELECT coalesce(sum(amount) FILTER (WHERE status='paid'),0) AS paid,
-               coalesce(sum(amount) FILTER (WHERE status='pending'),0) AS reserved,
-               count(*) FILTER (WHERE status IN ('paid','pending') AND
-                 (amount IS NULL OR amount <= 0 OR amount <> trunc(amount,2)
-                   OR company_id IS DISTINCT FROM ${input.companyId})) AS invalid_amounts
-          FROM payments WHERE ref_kind='sales' AND ref_id=${invoice.id}
+        SELECT coalesce(sum(p.amount) FILTER (WHERE p.status='paid'),0) ${installed?sql`-coalesce(sum(r.amount),0)`:sql``} AS paid,
+               coalesce(sum(p.amount) FILTER (WHERE p.status='pending'),0) AS reserved,
+               count(*) FILTER (WHERE (p.status IN ('paid','pending') AND
+                 (p.amount IS NULL OR p.amount <= 0 OR p.amount <> trunc(p.amount,2)
+                   OR p.company_id IS DISTINCT FROM ${input.companyId}))
+                   ${installed?sql`OR (r.payment_id IS NOT NULL AND (r.company_id IS DISTINCT FROM ${input.companyId} OR r.sales_document_id IS DISTINCT FROM ${invoice.id} OR p.status<>'paid' OR r.amount<>p.amount OR r.journal_entry_id IS NULL))`:sql``}) AS invalid_amounts
+          FROM payments p ${installed?sql`LEFT JOIN customer_portal_payment_refunds r ON r.payment_id=p.id`:sql``}
+          WHERE p.ref_kind='sales' AND p.ref_id=${invoice.id}
       `);
       nextAr = reconcileCustomerPortalAr(invoice, (result.rows as any[])[0], payment.amount, firstPaidTransition);
     }
