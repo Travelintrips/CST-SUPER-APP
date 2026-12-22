@@ -16,6 +16,7 @@ on:
       - 'artifacts/api-server/scripts/cp029-*'
       - 'artifacts/api-server/scripts/cp030-*'
       - 'artifacts/api-server/scripts/cp035-*'
+      - 'artifacts/api-server/scripts/cp036-*'
       - 'scripts/cp031-*'
       - 'scripts/cp032-*'
       - 'artifacts/api-server/src/lib/cp029*'
@@ -110,6 +111,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP035 isolated ownership and AR provenance review
         run: node --test artifacts/api-server/scripts/cp035-ledger-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP036 isolated invoice and bank provenance review
+        run: node --test artifacts/api-server/scripts/cp036-historical-evidence.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
