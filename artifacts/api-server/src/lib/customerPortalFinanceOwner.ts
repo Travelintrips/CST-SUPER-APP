@@ -294,12 +294,16 @@ export async function recognizeCustomerPortalInvoice(client:Client,c:OwnerContex
     if(mapping.rows.length!==1)invalid("ambiguous service mapping");
     revenueAccountId=Number(mapping.rows[0].coa_id);
   }
-  if(!revenueAccountId||!config.accountIds.TAX_OUTPUT)invalid("invoice COA missing");
+  const taxAccountId=config.accountIds.TAX_OUTPUT;
+  // Narrow optional configured mappings and reject malformed IDs before posting.
+  if(typeof revenueAccountId!=="number"||!int(revenueAccountId)||
+     typeof taxAccountId!=="number"||!int(taxAccountId))
+    throw Error("CP019C_REVIEW_REQUIRED: invoice COA missing or invalid");
   const prior=await client.query("SELECT id FROM accounting_entries WHERE source='sales_invoice' AND source_id=$1 AND company_id=1 AND source_module='customer_portal' AND status='posted'",[invoiceId]);
   const journalEntryId=await postCustomerPortalSalesInvoiceAtomic(drizzle(client) as unknown as AtomicPostingClient,{
     salesDocId:invoiceId,docNumber:e.doc_number,customerName:String(e.customer_name??"Customer Portal"),
     netAmount:Number(e.net_amount),taxAmount:Number(e.tax_amount),grandTotal:Number(e.gross_amount),invoiceDate,
-    revenueAccountId,taxAccountId:config.accountIds.TAX_OUTPUT,companyId:1
+    revenueAccountId,taxAccountId,companyId:1
   });
   return {status:"posted",journalEntryId,replayed:prior.rows.length===1};
 }
