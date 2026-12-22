@@ -1,0 +1,44 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import {readFile} from "node:fs/promises";
+const {Client}=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json")("pg");
+const opts={host:"127.0.0.1",port:55433,user:"cp019b_fixture",password:"cp019b-fixture-only",ssl:false};
+const read=async name=>readFile(new URL(name,import.meta.url),"utf8");
+const flatten=r=>(Array.isArray(r)?r:[r]).flatMap(x=>(x.rows??[]).map(y=>Object.values(y)[0]));
+test("CP035 isolated COA ownership projection and AR provenance fail closed",async()=>{
+ const admin=new Client({...opts,database:"cp019b_fixture"}); await admin.connect();
+ let db,created=false;
+ try{
+  assert.equal((await admin.query("select current_database() db")).rows[0].db,"cp019b_fixture");
+  await admin.query("create database cp035_fixture");created=true;
+  db=new Client({...opts,database:"cp035_fixture"});await db.connect();
+  await db.query(await read("./cp035-evidence-fixture.sql"));
+  const audit=await read("./cp035-ledger-reconstruction-review.sql");
+  const projection=await read("./cp035-ledger-projection-rehearsal.sql");
+  const check=async sql=>flatten(await db.query(sql));
+  const fingerprint=async()=> (await db.query("select md5(string_agg(to_jsonb(l)::text,'' order by id)) h from public.accounting_entry_lines l")).rows[0].h;
+  const before=await fingerprint();
+  const results=await check(audit);
+  for(const expected of ["CP035_LINE|PROJECTED_COMPANY_ONLY|1","CP035_LINE|EXACT_COMPANY_MATCH|1","CP035_AR|CANONICAL_LINEAGE_MISSING|1","CP035_AR|INVOICE_FIELDS_INVALID|1","CP035_AR|INVOICE_GL_MISSING|1","CP035_AR_RECONSTRUCTION_AUTHORIZED|false"])assert.ok(results.includes(expected),expected);
+  assert.ok((await check(projection)).includes("CP035_PROJECTION|MAPPED|1"));
+  assert.equal(await fingerprint(),before);
+  assert.equal((await db.query("select count(*)::int n from public.ar_subledger")).rows[0].n,0);
+  await db.query("update public.accounting_entry_lines set account_id=22 where id=2");
+  assert.ok((await check(audit)).includes("CP035_LINE|COA_CROSS_COMPANY_REJECT|1"));
+  await assert.rejects(db.query(projection),/CP035_UNRESOLVED_OWNERSHIP/);
+  await db.query("rollback");
+  await db.query("update public.accounting_entry_lines set account_id=12,company_id=2 where id=2");
+  assert.ok((await check(audit)).includes("CP035_LINE|LINE_CROSS_COMPANY_REJECT|1"));
+  await assert.rejects(db.query(projection),/CP035_UNRESOLVED_OWNERSHIP/);
+  await db.query("rollback");
+  await db.query("update public.accounting_entry_lines set company_id=1 where id=2; update public.cp035_source_contract set invoice_events=true,refunds=true,credit_notes=true");
+  assert.ok((await check(audit)).includes("CP035_AR|CANONICAL_LINEAGE_REVIEW_REQUIRED|1"));
+  await db.query("insert into public.payments values (1,1,'sales',101,'paid',40)");
+  assert.ok((await check(audit)).includes("CP035_AR|PAID_SNAPSHOT_MISMATCH|1"));
+  await db.query("update public.payments set amount=101");
+  assert.ok((await check(audit)).includes("CP035_AR|PAYMENT_INVALID_OR_OVERPAID|1"));
+  assert.equal(await fingerprint(),before);
+  console.log("CP035_COA_PROJECTION_ROLLBACK_AND_AR_PROVENANCE_HOLD_PASS");
+ }finally{if(db)await db.end();if(created)await admin.query("drop database cp035_fixture");await admin.end();}
+});

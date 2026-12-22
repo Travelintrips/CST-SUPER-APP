@@ -1,0 +1,17 @@
+CREATE TABLE public.accounting_entries(id int,company_id int,journal_id int,date date,status text,source text,source_id int,source_module text,source_event_id text,total_debit numeric,total_credit numeric);
+CREATE TABLE public.accounting_entry_lines(id int,entry_id int,account_id int,company_id int,debit numeric,credit numeric);
+CREATE TABLE public.chart_of_accounts(id int,company_id int,type text,is_active boolean,is_postable boolean,is_header boolean,status text);
+CREATE TABLE public.accounting_settings(id int,company_id int,ar_account_id int);
+CREATE TABLE public.sales_documents(id int,company_id int,kind text,status text,invoice_status text,invoice_date date,due_date date,grand_total numeric,amount_paid numeric);
+CREATE TABLE public.payments(id int,company_id int,ref_kind text,ref_id int,status text,amount numeric);
+CREATE TABLE public.customer_payment_finance_events(id bigint,company_id int,source_project text,event_type text,source_payment_id int,sales_document_id int,amount numeric,currency text);
+CREATE TABLE public.customer_portal_settlement_batches(id bigint,company_id int,status text,gross_amount numeric,settlement_journal_id int,canonical_bank_mutation_id int);
+CREATE TABLE public.customer_portal_settlement_items(id bigint,settlement_id bigint,payment_id int,gross_amount numeric,status text);
+CREATE TABLE public.ar_subledger(id int,company_id int,invoice_id int,gross_amount numeric,paid_amount numeric,outstanding_amount numeric,gl_entry_id int);
+CREATE TABLE public.cp035_source_contract(invoice_events boolean,refunds boolean,credit_notes boolean);
+INSERT INTO public.chart_of_accounts VALUES (11,1,'asset',true,true,false,'ACTIVE'),(12,1,'revenue',true,true,false,'ACTIVE'),(22,2,'revenue',true,true,false,'ACTIVE');
+INSERT INTO public.accounting_settings VALUES (1,1,11);
+INSERT INTO public.accounting_entries VALUES (1,1,1,'2026-12-21','posted','sales_invoice',101,'customer_portal','customer_portal:invoice:101',100,100);
+INSERT INTO public.accounting_entry_lines VALUES(1,1,11,NULL,100,0),(2,1,12,1,0,100);
+INSERT INTO public.sales_documents VALUES (101,1,'order','confirmed','invoiced','2026-12-21','2026-12-31',100,0),(102,1,'order','confirmed','invoiced',NULL,NULL,100,0),(103,1,'order','confirmed','invoiced','2026-12-21',NULL,100,0);
+INSERT INTO public.cp035_source_contract VALUES(false,false,false);
