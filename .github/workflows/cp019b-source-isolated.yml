@@ -24,6 +24,7 @@ on:
       - 'artifacts/api-server/scripts/cp041-*'
       - 'artifacts/api-server/scripts/cp043-*'
       - 'artifacts/api-server/scripts/cp044-*'
+      - 'artifacts/api-server/scripts/cp045-*'
       - 'artifacts/api-server/src/lib/cp041BusinessAgingGate.ts'
       - 'artifacts/api-server/src/routes/reports.ts'
       - 'artifacts/bizportal/src/pages/reports/ar-aging.tsx'
@@ -62,6 +63,8 @@ jobs:
         with:
           node-version: 22
       - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-ar.node-test.mjs
+      - name: CP045 offline official evidence byte custody (synthetic)
+        run: node --test artifacts/api-server/scripts/cp045-official-evidence-intake.node-test.mjs
       - name: CP029 strict E2E and business startup fence contracts
         run: node --experimental-strip-types --test artifacts/api-server/scripts/cp029-startup-fence.node-test.mjs
       - name: CP030 offline exact-source backup and restore review evidence
