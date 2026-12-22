@@ -422,6 +422,7 @@ async function _postEntryCore(
       // Never promote a historical draft or silently reuse a voided/mismatched
       // entry. Confirm the actual line signature in the caller transaction.
       const lines = await client.select({
+        companyId: accountingEntryLinesTable.companyId,
         accountId: accountingEntryLinesTable.accountId,
         debit: accountingEntryLinesTable.debit,
         credit: accountingEntryLinesTable.credit,
@@ -437,7 +438,7 @@ async function _postEntryCore(
           (input.paymentProvider != null && existing.paymentProvider !== input.paymentProvider) ||
           Number(existing.totalDebit) !== round2(input.lines.reduce((sum,l)=>sum+l.debit,0)) ||
           Number(existing.totalCredit) !== round2(input.lines.reduce((sum,l)=>sum+l.credit,0)) ||
-          lines.length !== input.lines.length || signature(lines) !== signature(input.lines)) {
+          lines.length !== input.lines.length || lines.some(l => l.companyId !== existing.companyId) || signature(lines) !== signature(input.lines)) {
         throw new Error("CUSTOMER_PORTAL_JOURNAL_REPLAY_CONFLICT");
       }
       return existing;
@@ -749,6 +750,7 @@ async function _postEntryCore(
   await client.insert(accountingEntryLinesTable).values(
     input.lines.map((l) => ({
       entryId: entry!.id,
+      companyId: entryValues.companyId,
       accountId: l.accountId,
       description: l.description ?? null,
       debit: String(round2(Number(l.debit) || 0)),

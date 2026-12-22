@@ -1034,6 +1034,9 @@ router.patch("/entries/:id", async (req, res) => {
     return res.status(400).json({ message: "Ada COA yang tidak aktif atau bukan milik perusahaan ini" });
   }
 
+  if (entry.companyId == null || !Number.isSafeInteger(entry.companyId) || entry.companyId <= 0) {
+    return res.status(409).json({ code: "JOURNAL_COMPANY_UNVERIFIED", message: "Identitas perusahaan jurnal belum terverifikasi." });
+  }
   const oldLines = await db
     .select()
     .from(accountingEntryLinesTable)
@@ -1059,6 +1062,7 @@ router.patch("/entries/:id", async (req, res) => {
       await tx.insert(accountingEntryLinesTable).values(
         normalizedLines.map((line) => ({
           entryId: id,
+          companyId: entry.companyId,
           accountId: line.accountId,
           debit: line.debit.toFixed(2),
           credit: line.credit.toFixed(2),

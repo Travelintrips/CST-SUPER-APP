@@ -54,7 +54,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
      SELECT l.*,e.id actual_id,
        coalesce(sum(a.debit-a.credit) FILTER(WHERE a.account_id=$3),0) actual_ar,
        coalesce(sum(a.debit),0) debit,coalesce(sum(a.credit),0) credit,
-       count(a.id) line_count,count(a.id) FILTER(WHERE c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR a.debit<0 OR a.credit<0 OR (a.debit>0 AND a.credit>0)) invalid_lines,
+       count(a.id) line_count,count(a.id) FILTER(WHERE a.company_id IS DISTINCT FROM $1 OR c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR a.debit<0 OR a.credit<0 OR (a.debit>0 AND a.credit>0)) invalid_lines,
        e.total_debit,e.total_credit,e.source_event_id,e.source::text actual_source,e.date actual_date,
        e.status::text actual_status,e.source_module,e.company_id
      FROM legs l LEFT JOIN accounting_entries e ON e.id=l.journal_id
@@ -88,7 +88,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   const gl=await client.query(`SELECT e.id,e.source::text,e.source_event_id,e.total_debit::text,e.total_credit::text,
     coalesce(sum(l.debit),0)::text debit,coalesce(sum(l.credit),0)::text credit,
     coalesce(sum(l.debit-l.credit) FILTER(WHERE l.account_id=$3),0)::text ar,
-    count(l.id)::int lines,count(l.id) FILTER(WHERE c.type='expense')::int expense_lines,count(l.id) FILTER(WHERE c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR l.debit<0 OR l.credit<0 OR (l.debit>0 AND l.credit>0))::int bad
+    count(l.id)::int lines,count(l.id) FILTER(WHERE c.type='expense')::int expense_lines,count(l.id) FILTER(WHERE l.company_id IS DISTINCT FROM $1 OR c.id IS NULL OR c.company_id IS DISTINCT FROM $1 OR l.debit<0 OR l.credit<0 OR (l.debit>0 AND l.credit>0))::int bad
     FROM accounting_entries e LEFT JOIN accounting_entry_lines l ON l.entry_id=e.id
     LEFT JOIN chart_of_accounts c ON c.id=l.account_id
     WHERE e.company_id=$1 AND e.source_module='customer_portal' AND e.status='posted' AND e.date<=$2::date GROUP BY e.id ORDER BY e.id`,[companyId,asOf,ar]);

@@ -154,6 +154,14 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(await withCustomerPortalFinanceSavepoint(client,()=>post(qc,args)),id);
     assert.equal(await count("accounting_entries"),1);
     assert.equal(await count("ledger_events"),1);
+    assert.equal((await client.query("select count(*)::int n from accounting_entry_lines where company_id=1")).rows[0].n,3);
+    for(const invalidCompany of [null,2]) {
+      await client.query("update accounting_entry_lines set company_id=$1 where entry_id=$2",[invalidCompany,id]);
+      await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>post(qc,args)),/JOURNAL_REPLAY_CONFLICT/);
+      await client.query("update accounting_entry_lines set company_id=1 where entry_id=$1",[id]);
+    }
+    assert.equal(await withCustomerPortalFinanceSavepoint(client,()=>post(qc,args)),id);
+    console.log("CP034_NEW_GL_LINE_COMPANY_AND_STRICT_REPLAY_PASS");
     await assert.rejects(withCustomerPortalFinanceSavepoint(client,()=>client.query("UPDATE accounting_entries SET checksum_hash='forbidden' WHERE id=$1",[id])),/CP022_FIXTURE_POSTED_ENTRY_UPDATE_DENIED/);
     console.log("CP022_EXISTING_POSTED_UPDATE_GUARD_CHECKSUM_BEFORE_FINAL_STATUS_PASS");
     assert.deepEqual((await client.query("select account_id,debit::text,credit::text from accounting_entry_lines order by account_id")).rows,[
@@ -431,6 +439,14 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
         VALUES(905,1,'CP020-CANCEL',0,'confirmed','invoiced','unpaid',100,'2026-12-21','2026-12-24'),
               (906,1,'LEGACY-AR',20,'confirmed','invoiced','partial',100,'2026-12-21','2026-12-24');
     `);
+    for(const invalidCompany of [null,2]) {
+      await client.query("update accounting_entry_lines set company_id=$1 where entry_id=$2",[invalidCompany,id]);
+      const invalid=await aging(client,1,"2026-12-24");
+      assert.equal(invalid.reconciled,false);
+      assert.ok(invalid.issues.includes("INVALID_GL:"+id));
+      await client.query("update accounting_entry_lines set company_id=1 where entry_id=$1",[id]);
+    }
+    console.log("CP034_LEGACY_GL_COMPANY_MISSING_OR_MISMATCH_REPORT_HOLD_PASS");
     const cp020ddl=(await readFile(resolve(repo,"lib/db/migrations/cp020-customer-portal-ledger-DRAFT.sql"),"utf8"))
       .replace(/public\.(?=(?:accounting_entries|accounting_entry_lines|cp020_protect_))/g,"pg_temp.");
     await client.query(cp020ddl);

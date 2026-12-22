@@ -340,6 +340,8 @@ export const accountingEntriesTable = pgTable("accounting_entries", {
 
 export const accountingEntryLinesTable = pgTable("accounting_entry_lines", {
   id: serial("id").primaryKey(),
+  // Existing DEV column; legacy NULL values remain unresolved, not backfilled.
+  companyId: integer("company_id"),
   entryId: integer("entry_id")
     .notNull()
     .references(() => accountingEntriesTable.id, { onDelete: "cascade" }),
