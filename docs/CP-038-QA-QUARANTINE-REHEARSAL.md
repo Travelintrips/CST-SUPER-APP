@@ -1,0 +1,6 @@
+# CP038 — QA history quarantine rehearsal
+Draft only. No live schema migration, role grant, data change, deploy, OTP or worker action.
+The retired CF-CP-6 / CF-CP-6C package entrypoints and checked-in bundle now fail closed before imports or secret loading. Original implementations remain in Git history; use isolated CI finance fixtures instead.
+The review schema is restricted to explicitly disposable databases. It records SHA-256 evidence-bound, append-only QA document labels, never deletes business/QA rows or changes official ledgers. Recheck exact typed payment/document/company provenance on every read; stale, conflicting, pending, missing or bank-reference evidence remains HOLD. RLS denies direct access without policy. A privileged database owner can still alter schema; this is not a live security certification.
+The review GL view labels exact typed links separately from legacy candidates, never excludes or changes official journals. Unresolved invoices require source issuance evidence and independently verified company, bank and GL lineage. No AR Aging total or reconciliation is certified by this rehearsal. An empty AR subledger does not establish a zero receivable balance.
+Any future migration, role mapping, actual historical correction or approved financial report requires independent evidence and explicit maintenance approval.

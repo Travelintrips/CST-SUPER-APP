@@ -18,6 +18,9 @@ on:
       - 'artifacts/api-server/scripts/cp035-*'
       - 'artifacts/api-server/scripts/cp036-*'
       - 'artifacts/api-server/scripts/cp037-*'
+      - 'artifacts/api-server/scripts/cp038-*'
+      - 'artifacts/api-server/scripts/*cf-cp-6*harness.mjs'
+      - 'artifacts/api-server/package.json'
       - 'artifacts/api-server/src/lib/services/invoiceStatusService.ts'
       - 'artifacts/api-server/src/routes/sales.ts'
       - 'scripts/cp031-*'
@@ -122,6 +125,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP037 isolated QA provenance and issuance source contract
         run: node --test artifacts/api-server/scripts/cp037-historical-correction.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP038 quarantine and retired live QA entrypoints
+        run: node --test artifacts/api-server/scripts/cp038-quarantine.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
