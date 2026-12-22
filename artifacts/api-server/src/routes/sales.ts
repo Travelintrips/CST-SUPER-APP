@@ -702,6 +702,26 @@ router.post("/documents/:id/action", async (req, res) => {
       if (doc.invoiceStatus === "invoiced") {
         return res.status(409).json({ message: "Invoice sudah diterbitkan untuk dokumen ini" });
       }
+      // Auto-numbering: INV/YYYY/NNNN
+      const invYear = new Date().getFullYear();
+      const [{ invCount }] = await db
+        .select({ invCount: sql<number>`cast(count(*) as int)` })
+        .from(salesDocumentsTable)
+        .where(sql`invoice_number IS NOT NULL`);
+      const invSeq = (Number(invCount) + 1).toString().padStart(4, "0");
+      const invoiceNumber = `INV/${invYear}/${invSeq}`;
+      const invoiceDate = new Date().toISOString().split("T")[0]!;
+      // Auto due date: invoiceDate + paymentTermDays (default 30)
+      const termDays = Number((doc as Record<string, unknown>)["paymentTermDays"] ?? 30);
+      const due = new Date(Date.now() + termDays * 24 * 60 * 60 * 1000);
+      if (!Number.isSafeInteger(termDays) || termDays < 0 || !Number.isFinite(due.getTime())) {
+        return res.status(409).json({ message: "Jatuh tempo invoice tidak valid." });
+      }
+      const dueDate = due.toISOString().split("T")[0]!;
+      // Commit invoice status and issuance metadata in one compare-and-set.
+      if (doc.companyId == null || doc.companyId <= 0 || !["confirmed", "done"].includes(doc.status)) {
+        return res.status(409).json({ message: "Identitas perusahaan atau status penerbitan invoice tidak valid." });
+      }
       const salesPosted = await postSalesInvoice({
         salesDocId: doc.id,
         docNumber: doc.docNumber,
@@ -717,25 +737,14 @@ router.post("/documents/:id/action", async (req, res) => {
           message: "Invoice penjualan tetap draft karena jurnal pendapatan/PPN Keluaran gagal dibuat.",
         });
       }
-      const invResult = await markSalesInvoiced(id, "manual");
+      const invResult = await markSalesInvoiced(id, "manual", {
+        companyId: doc.companyId, invoiceNumber, invoiceDate, dueDate,
+      });
       if (!invResult.ok || invResult.alreadySet) {
-        return res.status(invResult.alreadySet ? 409 : 500).json({
+        return res.status(409).json({
           message: invResult.error ?? "Invoice sudah diterbitkan untuk dokumen ini",
         });
       }
-      // Auto-numbering: INV/YYYY/NNNN
-      const invYear = new Date().getFullYear();
-      const [{ invCount }] = await db
-        .select({ invCount: sql<number>`cast(count(*) as int)` })
-        .from(salesDocumentsTable)
-        .where(sql`invoice_number IS NOT NULL`);
-      const invSeq = (Number(invCount) + 1).toString().padStart(4, "0");
-      const invoiceNumber = `INV/${invYear}/${invSeq}`;
-      const invoiceDate = new Date().toISOString().split("T")[0]!;
-      // Auto due date: invoiceDate + paymentTermDays (default 30)
-      const termDays = Number((doc as Record<string, unknown>)["paymentTermDays"] ?? 30);
-      const dueDate = new Date(Date.now() + termDays * 24 * 60 * 60 * 1000).toISOString().split("T")[0]!;
-      // invoiceStatus already set by markSalesInvoiced() above
       patch["invoiceNumber"] = invoiceNumber;
       patch["invoiceDate"] = invoiceDate;
       patch["dueDate"] = dueDate;
@@ -834,7 +843,8 @@ router.post("/documents/:id/action", async (req, res) => {
         reason: typeof reversalReason === "string" ? reversalReason : typeof cancelReason === "string" ? cancelReason : null,
       });
     });
-  } else {
+  } else if (action !== "mark_invoiced") {
+    // markSalesInvoiced already committed all issuance fields atomically.
     await db.update(salesDocumentsTable).set(patch).where(eq(salesDocumentsTable.id, id));
   }
 
