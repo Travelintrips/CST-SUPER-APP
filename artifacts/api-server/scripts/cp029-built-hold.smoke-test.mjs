@@ -35,9 +35,12 @@ test("isolated network namespace, exact SHA, fail-closed env and separate HOLD H
  }finally{child.kill("SIGTERM");await exited}
  // Test the real compiled business entrypoint with HOLD settings in this
  // network-none, read-only container, with no database/provider credentials.
- const rejected=spawnSync(process.execPath,[business],{env:baseEnv,encoding:"utf8",timeout:10000});
- assert.notEqual(rejected.status,0);
- assert.match(rejected.stderr,/CP029_BUSINESS_STARTUP_DENIED/);
- assert.ok(!rejected.stdout.includes("Server listening"));
+ for(let attempt=0;attempt<2;attempt++){
+  const rejected=spawnSync(process.execPath,[business],{env:baseEnv,encoding:"utf8",timeout:10000});
+  assert.notEqual(rejected.status,0);
+  assert.match(rejected.stderr,/CP029_BUSINESS_STARTUP_DENIED/);
+  assert.ok(!rejected.stdout.includes("Server listening"));
+ }
  console.log("CP029_COMPILED_BUSINESS_BOOT_DENIED_IN_HOLD_PASS");
+ console.log("CP041_COMPILED_HOLD_RESTART_TWICE_NO_BUSINESS_BOOT_PASS");
 });
