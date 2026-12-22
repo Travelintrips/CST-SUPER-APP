@@ -158,6 +158,7 @@ router.post("/customer-portal/aging-gl",requireFinanceApproveRole,async(req:Requ
     await verifyCustomerPortalOwner(client,context);
     const result=await customerPortalAgingAndGl(client,context.companyId,req.body?.asOf);
     await client.query("ROLLBACK");
+    if(!result.businessReportEligible)return res.status(409).json({code:"CP041_BUSINESS_AR_EVIDENCE_HOLD",message:"Bukti penerbitan dan rekonsiliasi belum lengkap; saldo tidak disertifikasi."});
     return res.json(result);
   }catch(error){
     await client.query("ROLLBACK");

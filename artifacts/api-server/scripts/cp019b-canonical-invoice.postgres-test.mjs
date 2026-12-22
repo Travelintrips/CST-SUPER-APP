@@ -472,6 +472,7 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     await client.query("delete from customer_payment_finance_events where source_payment_id=303");
     const report=await aging(client,1,"2026-12-24");
     assert.equal(report.reconciled,true,JSON.stringify(report.issues));
+    assert.equal(report.businessReportEligible,false,"legacy internally balanced fixture without exact issuance events must not be published");
     assert.equal(report.totalOutstanding,"170.00");
     assert.equal(report.glAr,"170.00");
     assert.equal(report.buckets["31_60"],"70.00");

@@ -167,21 +167,9 @@ function bucketDays(d: number): "0-30" | "31-60" | "61-90" | "90+" {
 
 router.get("/ar-aging", async (req, res) => {
   if (!(await requireAdmin(req, res))) return;
-  const effectiveCompanyId = resolveEffectiveCompany(req);
-  const arConds: SQL[] = [eq(salesDocumentsTable.kind, "order"), eq(salesDocumentsTable.invoiceStatus, "to_invoice")];
-  if (effectiveCompanyId !== null) arConds.push(eq(salesDocumentsTable.companyId, effectiveCompanyId));
-  const docs = await db.select().from(salesDocumentsTable).where(and(...arConds));
-  const now = Date.now();
-  const buckets = { "0-30": 0, "31-60": 0, "61-90": 0, "90+": 0 } as Record<string, number>;
-  const items = docs.map((d) => {
-    const outstanding = Math.max(0, Number(d.grandTotal) - Number(d.amountPaid));
-    const baseDate = d.confirmedAt ?? d.createdAt;
-    const daysOld = Math.floor((now - baseDate.getTime()) / 86400000);
-    const bucket = bucketDays(daysOld);
-    return { id: d.id, docNumber: d.docNumber, customerName: d.customerName, grandTotal: Number(d.grandTotal), amountPaid: Number(d.amountPaid), amount: outstanding, daysOld, bucket, confirmedAt: d.confirmedAt?.toISOString() ?? d.createdAt.toISOString() };
-  }).filter((i) => i.amount > OUTSTANDING_THRESHOLD);
-  items.forEach((i) => { buckets[i.bucket] += i.amount; });
-  res.json({ total: items.reduce((s, i) => s + i.amount, 0), buckets, items: items.sort((a, b) => b.daysOld - a.daysOld) });
+  // CP041: an order marked to_invoice is not an issued trade receivable.
+  // Do not return an empty/zero report as a substitute for missing evidence.
+  res.status(409).json({code:"CP041_LEGACY_AR_EVIDENCE_HOLD",message:"Laporan piutang ditahan sampai bukti invoice dan jurnal direkonsiliasi."});
 });
 
 router.get("/ap-aging", async (req, res) => {

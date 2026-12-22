@@ -1,0 +1,48 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import {readFile} from "node:fs/promises";
+const {Client}=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json")("pg");
+const opts={host:"127.0.0.1",port:55433,user:"cp019b_fixture",password:"cp019b-fixture-only",ssl:false};
+const read=name=>readFile(new URL(name,import.meta.url),"utf8");
+test("CP041 append-only consolidated classification and journal release hold",async()=>{
+ const admin=new Client({...opts,database:"cp019b_fixture"});await admin.connect();
+ let db,created=false,role=false;
+ try{
+  const ddl=await read("cp041-consolidated-review.sql");
+  await assert.rejects(admin.query(ddl),/CP041_DISPOSABLE_DATABASE_REQUIRED/);await admin.query("rollback");
+  await admin.query("create database cp038_fixture");created=true;
+  db=new Client({...opts,database:"cp038_fixture"});await db.connect();
+  await db.query(await read("cp035-evidence-fixture.sql"));
+  await db.query((await read("cp036-evidence-fixture.sql")).split("INSERT INTO")[0]);
+  await db.query(await read("cp037-evidence-fixture.sql"));
+  await db.query("insert into cp036_company_evidence values(1,true),(2,true); insert into cp036_invoice_evidence values(101,true,true,false,false,false),(102,false,false,false,false,false),(103,false,false,false,false,false); insert into sales_documents values(104,null,'order','confirmed','to_invoice',null,null,10,0)");
+  await db.query(await read("cp038-quarantine-rehearsal.sql"));
+  await db.query(await read("cp039-correction-preview.sql"));
+  await db.query(await read("cp040-master-fixture.sql"));
+  await db.query(await read("cp040-master-review.sql"));
+  await db.query(await read("cp040-origin-fixture.sql"));await db.query(await read("cp040-origin-review.sql"));
+  const hash=async()=>JSON.stringify((await db.query("select (select jsonb_agg(to_jsonb(d) order by id) from sales_documents d) d,(select jsonb_agg(to_jsonb(p) order by id) from payments p) p,(select jsonb_agg(to_jsonb(e) order by id) from accounting_entries e) g,(select jsonb_agg(to_jsonb(l) order by id) from accounting_entry_lines l) l,(select count(*) from ar_subledger) a")).rows);
+  const before=await hash();
+  await db.query(ddl);
+  const decision=async id=>(await db.query("select decision from cp041_review.document_release where id=$1",[id])).rows[0].decision;
+  assert.equal(await decision(101),"CFCP6C_QA_REVIEW_ONLY");assert.equal(await decision(102),"DEMO_REVIEW_ONLY");
+  assert.equal(await decision(103),"OWNER_QA_LIFECYCLE_HOLD");assert.equal(await decision(104),"UNKNOWN_EVIDENCE_HOLD");
+  assert.equal((await db.query("select count(*)::int n from cp041_review.review_ledger")).rows[0].n,3);
+  assert.equal((await db.query("select count(*)::int n from cp041_review.journal_release where posting_authorized or reversal_authorized")).rows[0].n,0);
+  await assert.rejects(db.query("update cp041_review.review_ledger set classification='DEMO_REVIEW_ONLY'"),/CP041_APPEND_ONLY/);
+  await assert.rejects(db.query("delete from cp041_review.review_ledger"),/CP041_APPEND_ONLY/);
+  await assert.rejects(db.query("truncate cp041_review.review_ledger"),/APPEND_ONLY/);
+  await assert.rejects(db.query("insert into cp041_review.review_ledger(document_id,company_id,classification,evidence_sha) values(104,null,'DEMO_REVIEW_ONLY',repeat('0',64))"),/CP041_EVIDENCE_REJECTED/);
+  await db.query("create role cp041_reader nologin nobypassrls");role=true;
+  await db.query("grant usage on schema cp041_review to cp041_reader; grant select on cp041_review.review_ledger to cp041_reader; set role cp041_reader");
+  assert.equal((await db.query("select count(*)::int n from cp041_review.review_ledger")).rows[0].n,0);await db.query("reset role");
+  await db.query("update cp040_origin_evidence set current_lines_exact=false where document_id=102");assert.equal(await decision(102),"STALE_EVIDENCE_HOLD");
+  await db.query("update cp040_origin_evidence set current_lines_exact=true where document_id=102");assert.equal(await decision(102),"DEMO_REVIEW_ONLY");
+  await db.query("update cp037_payment_provenance set raw_dev=false where id=1");assert.equal(await decision(101),"STALE_EVIDENCE_HOLD");
+  await db.query("update cp037_payment_provenance set raw_dev=true where id=1");assert.equal(await decision(101),"CFCP6C_QA_REVIEW_ONLY");
+  assert.equal((await db.query("select count(*)::int n from cp041_review.document_release where business_ar_admitted or financial_release_authorized")).rows[0].n,0);
+  assert.equal(await hash(),before);
+  console.log("CP041_CONSOLIDATED_LEDGER_APPEND_ONLY_RLS_STALE_NO_AR_OR_REVERSAL_PASS");
+ }finally{if(db)await db.end();if(created)await admin.query("drop database cp038_fixture");if(role)await admin.query("drop role cp041_reader");await admin.end();}
+});

@@ -21,6 +21,10 @@ on:
       - 'artifacts/api-server/scripts/cp038-*'
       - 'artifacts/api-server/scripts/cp039-*'
       - 'artifacts/api-server/scripts/cp040-*'
+      - 'artifacts/api-server/scripts/cp041-*'
+      - 'artifacts/api-server/src/lib/cp041BusinessAgingGate.ts'
+      - 'artifacts/api-server/src/routes/reports.ts'
+      - 'artifacts/bizportal/src/pages/reports/ar-aging.tsx'
       - 'artifacts/api-server/scripts/*cf-cp-6*harness.mjs'
       - 'artifacts/api-server/package.json'
       - 'artifacts/api-server/src/lib/services/invoiceStatusService.ts'
@@ -139,6 +143,12 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP040 isolated master ownership evidence guard
         run: node --test artifacts/api-server/scripts/cp040-master.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP041 consolidated origin ledger and reporting gate
+        run: |
+          node --test artifacts/api-server/scripts/cp041-consolidated.postgres-test.mjs
+          node --experimental-strip-types --test artifacts/api-server/scripts/cp041-business-aging.node-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema

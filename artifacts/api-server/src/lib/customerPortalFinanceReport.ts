@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { businessArEvidenceEligible } from "./cp041BusinessAgingGate.js";
 
 type Client=Pick<pg.PoolClient,"query">;
 const validDay=(v:unknown):v is string=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v+"T00:00:00Z"))&&new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v;
@@ -120,6 +121,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   if(legacy.orphan_batches>0)issues.push("ORPHAN_SETTLEMENT_BATCHES:"+legacy.orphan_batches);
   const issuanceInstalled=(await client.query("SELECT to_regclass('customer_portal_invoice_finance_events') IS NOT NULL AS installed")).rows[0]?.installed===true;
   let unrecognized=0n;
+  let issuanceEvidence:{sales_document_id:unknown;exact:unknown;posted:unknown}[]=[];
   if(!issuanceInstalled)issues.push("INVOICE_EVENT_SCHEMA_MISSING");
   else {
     const issued=await client.query(`SELECT x.sales_document_id,x.gross_amount::text,
@@ -132,6 +134,7 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
        AND j.date<=$2::date) AS posted
       FROM customer_portal_invoice_finance_events x LEFT JOIN sales_documents d ON d.id=x.sales_document_id
       WHERE x.company_id=$1 AND x.invoice_date<=$2::date`,[companyId,asOf]);
+    issuanceEvidence=issued.rows;
     for(const x of issued.rows){
       if(x.exact!==true)issues.push("INVOICE_EVENT_MISMATCH:"+x.sales_document_id);
       if(!x.posted){issues.push("UNPOSTED_INVOICE:"+x.sales_document_id);unrecognized+=signed(x.gross_amount);}
@@ -150,5 +153,5 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   }
   return {companyId,asOf,scope:"customer_portal",settlementAnomalies:legacy,rows,buckets:Object.fromEntries(Object.entries(buckets).map(([k,v])=>[k,decimal(v)])),accounts:accounts.rows,
     issuanceEventSchemaInstalled:issuanceInstalled,unrecognizedInvoiceAmount:decimal(unrecognized),totalOutstanding:decimal(total),glAr:decimal(ledgerAr),totalDebit:decimal(debit),totalCredit:decimal(credit),balanced:debit===credit,
-    reconciled:issues.length===0,issues};
+    reconciled:issues.length===0,businessReportEligible:businessArEvidenceEligible(rows,issuanceEvidence,issues.length===0,issuanceInstalled),issues};
 }
