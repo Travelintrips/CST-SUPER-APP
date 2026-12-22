@@ -16,6 +16,7 @@ on:
       - 'artifacts/api-server/scripts/cp029-*'
       - 'artifacts/api-server/scripts/cp030-*'
       - 'scripts/cp031-*'
+      - 'scripts/cp032-*'
       - 'artifacts/api-server/src/lib/cp029*'
       - 'artifacts/api-server/src/lib/safeDev.ts'
       - 'artifacts/api-server/src/lib/e2eSafetyGuard.ts'
@@ -53,6 +54,8 @@ jobs:
         run: node --test artifacts/api-server/scripts/cp030-release-evidence.node-test.mjs
       - name: CP031 explicit Hostinger DEV frontend fence
         run: node --test scripts/cp031-hostinger-dev-frontend.test.mjs
+      - name: CP032 portable HOLD evidence integrity
+        run: node --test scripts/cp032-hold-evidence.test.mjs
   postgres-savepoint:
     runs-on: ubuntu-latest
     timeout-minutes: 8

@@ -70,3 +70,13 @@ jobs:
         run: pnpm --filter @workspace/bizportal --fail-if-no-match run typecheck
       - name: Typecheck embedded Customer Portal
         run: pnpm --filter @workspace/customer-portal --fail-if-no-match run typecheck
+      - name: Package portable CP032 HOLD evidence (not deployable)
+        run: |
+          node scripts/cp032-hold-evidence.mjs create "$RUNNER_TEMP/cp032-evidence" "$GIT_COMMIT_SHA" "$GITHUB_RUN_ID"
+          node scripts/cp032-hold-evidence.mjs verify "$RUNNER_TEMP/cp032-evidence" "$GIT_COMMIT_SHA" "$GITHUB_RUN_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp032-hold-evidence-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/cp032-evidence/
+          if-no-files-found: error
+          retention-days: 7
