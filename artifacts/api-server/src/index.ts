@@ -8,7 +8,7 @@ import { seedAccountingDefaults, seedAdditionalTaxes, repairMandiriCiputatHierar
 import { syncDevCoaToFixture } from "./lib/coaDevSync";
 import { seedLogisticsServiceItems } from "./lib/seedLogisticsItems";
 import { seedCatalogProducts } from "./lib/seedCatalogProducts";
-import { seedDemoData, seedDemoDrivers, seedAirFreightRates } from "./lib/seedDemoData";
+import { seedAirFreightRates } from "./lib/seedDemoData";
 import { startImapPoller } from "./lib/imapPoller";
 import { startOcrTempCleanup } from "./lib/ocrTempCleanup";
 import { startVmfGapNotifier, runVmfGapCheck } from "./lib/vmfGapNotifier";
@@ -2358,12 +2358,7 @@ async function startServer() {
       try {
         await seedLogisticsServiceItems();
         await seedCatalogProducts();
-        // Demo fixtures are dev-only — skip in production deployments to keep
-        // the production database free of synthetic test data.
-        if (process.env["REPLIT_DEPLOYMENT"] !== "1") {
-          await seedDemoData();
-          await seedDemoDrivers();
-        }
+        // CP040: financial/user demo fixtures are retired on every hosted startup.
         await seedAirFreightRates();
         await remediateOrphanProducts();
         markStartupSeedPhaseCompleted("logistics_catalog_demo");

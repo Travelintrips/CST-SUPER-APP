@@ -29,6 +29,14 @@ test("CP040 master identity is a current candidate, never historical AR admissio
   assert.equal(await decision(102),"MASTER_COMPANY_UNASSIGNED_HOLD");
   assert.equal(await decision(103),"CURRENT_OWNER_MATCH_CHRONOLOGY_HOLD");
   assert.equal(await decision(104),"CUSTOMER_REF_ABSENT_HOLD");
+  await db.query(await read("cp040-origin-fixture.sql"));await db.query(await read("cp040-origin-review.sql"));
+  const origin=async id=>(await db.query("select decision from cp040_review.origin_review where id=$1",[id])).rows[0].decision;
+  assert.equal(await origin(102),"DEMO_ORIGIN_CORROBORATED_REVIEW_ONLY");
+  assert.equal(await origin(103),"OWNER_QA_ORIGIN_DOCUMENTED_LIFECYCLE_HOLD");
+  assert.equal(await origin(104),"UNKNOWN_ORIGIN_HOLD");
+  await db.query("update cp040_origin_evidence set current_lines_exact=false where document_id=102");assert.equal(await origin(102),"UNKNOWN_ORIGIN_HOLD");
+  await db.query("update cp040_origin_evidence set current_lines_exact=true where document_id=102");
+  assert.equal((await db.query("select count(*)::int n from cp040_review.origin_review where ar_admission_authorized or journal_reversal_authorized")).rows[0].n,0);
   await zero();
   await db.query("update cp040_master_evidence set master_company_id=2 where document_id=103");
   assert.equal(await decision(103),"MASTER_COMPANY_CONFLICT_HOLD");
@@ -46,4 +54,14 @@ test("CP040 master identity is a current candidate, never historical AR admissio
   assert.equal((await db.query("select count(*)::int n from ar_subledger")).rows[0].n,0);
   console.log("CP040_MASTER_SNAPSHOT_SCOPE_CONFLICT_CHRONOLOGY_NO_AR_ADMISSION_PASS");
  }finally{if(db)await db.end();if(created)await admin.query("drop database cp038_fixture");await admin.end();}
+});
+
+test("CP040 legacy demo write entrypoints are unconditionally disabled",async()=>{
+ const index=await read("../src/index.ts");const seed=await read("../src/lib/seedDemoData.ts");
+ assert.doesNotMatch(index,/await seedDemo(Data|Drivers)\(/);
+ assert.match(seed,/export async function seedDemoData\(\): Promise<void> \{\s*if \(legacyDemoSeedDisabled\(\)\) throw new Error\("CP040_LEGACY_DEMO_SEED_DISABLED"\)/);
+ assert.match(seed,/export async function seedDemoDrivers\(\) \{\s*if \(legacyDemoSeedDisabled\(\)\) throw new Error\("CP040_LEGACY_DEMO_SEED_DISABLED"\)/);
+ assert.match(seed,/function legacyDemoSeedDisabled\(\): boolean \{ return true; \}/);
+ assert.match(index,/await seedAirFreightRates\(\)/);
+ console.log("CP040_LEGACY_DEMO_STARTUP_DISABLED_PASS");
 });
