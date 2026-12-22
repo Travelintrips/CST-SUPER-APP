@@ -1,7 +1,7 @@
 // Offline review evidence only. This module has no executor, network, DB or approval authority.
 import { createHash } from 'node:crypto';
 export const DEV_PROJECT = 'xssrfshdrtdfupgqwfdw';
-export const PORTAL_SHA = '2011f3632e1b430bf821e339aa45b5c2e1bd876c';
+export const PORTAL_SHA = 'e353c75de3269a5be8aec85100767f3698c85e30';
 export const MIGRATIONS = Object.freeze(["lib/db/migrations/cp022-preflight-DRAFT.sql","lib/db/migrations/cp019c-customer-portal-refunds-DRAFT.sql","lib/db/migrations/cp020-customer-portal-ledger-DRAFT.sql","lib/db/migrations/cp021-customer-portal-invoice-event-DRAFT.sql","lib/db/migrations/cp022-admission-DRAFT.sql","lib/db/migrations/cp023-legacy-settlement-quarantine-DRAFT.sql","lib/db/migrations/cp023-rollback-DRAFT.sql","lib/db/migrations/cp022-rollback-DRAFT.sql"].map((path,i)=>Object.freeze({path, phase:i===0?'preflight':i<6?'forward':'rollback'})));
 const sha = x => typeof x === 'string' && /^[a-f0-9]{40}$/.test(x) && !/^0+$/.test(x);
 const hash = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x) && !/^0+$/.test(x);

@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+import { resolveHostingerDevFrontend } from "../../scripts/cp031-hostinger-dev-frontend.mjs";
+const hostingerDev = resolveHostingerDevFrontend(process.env);
 
 const rawPort = process.env.PORT;
 const port = rawPort ? Number(rawPort) : 3000;
@@ -29,21 +31,21 @@ const viteHmr = !isDeployment && replitDevDomain
 // sport_center Supabase connection (SUPABASE_URL_DEV / SUPABASE_ANON_KEY_DEV).
 // In production, use the VITE_SUPABASE_* secrets or SUPABASE_* configs.
 const isDeploy = !!process.env.REPLIT_DEPLOYMENT;
-const resolvedSupabaseUrl = isDeploy
+const resolvedSupabaseUrl = hostingerDev?.url ?? (isDeploy
   ? (process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "")
-  : (process.env.SUPABASE_URL_DEV ?? process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "");
-const resolvedSupabaseAnonKey = isDeploy
+  : (process.env.SUPABASE_URL_DEV ?? process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? ""));
+const resolvedSupabaseAnonKey = hostingerDev?.key ?? (isDeploy
   ? (process.env.VITE_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY ?? "")
-  : (process.env.SUPABASE_ANON_KEY_DEV ?? process.env.VITE_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY ?? "");
+  : (process.env.SUPABASE_ANON_KEY_DEV ?? process.env.VITE_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY ?? ""));
 
 export default defineConfig({
   base: basePath,
   define: {
     "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(resolvedSupabaseUrl),
     "import.meta.env.VITE_SUPABASE_ANON_KEY": JSON.stringify(resolvedSupabaseAnonKey),
-    "import.meta.env.VITE_REPLIT_DEV_DOMAIN": JSON.stringify(process.env.REPLIT_DEV_DOMAIN ?? ""),
+    "import.meta.env.VITE_REPLIT_DEV_DOMAIN": JSON.stringify(hostingerDev?.replitDomain ?? process.env.REPLIT_DEV_DOMAIN ?? ""),
     "import.meta.env.VITE_GOOGLE_MAPS_API_KEY": JSON.stringify(process.env.GOOGLE_MAPS_API_KEY ?? ""),
-    "import.meta.env.VITE_API_BASE_URL": JSON.stringify(process.env.VITE_API_BASE_URL ?? ""),
+    "import.meta.env.VITE_API_BASE_URL": JSON.stringify(hostingerDev?.apiBase ?? process.env.VITE_API_BASE_URL ?? ""),
   },
   plugins: [
     {
@@ -76,8 +78,8 @@ if (h.indexOf('access_token') !== -1 || h.indexOf('error=') !== -1 ||
     },
     react(),
     tailwindcss(),
-    runtimeErrorOverlay(),
-    ...(process.env.NODE_ENV !== "production" &&
+    ...(!hostingerDev ? [runtimeErrorOverlay()] : []),
+    ...(!hostingerDev && process.env.NODE_ENV !== "production" &&
     process.env.REPL_ID !== undefined
       ? [
           await import("@replit/vite-plugin-cartographer").then((m) =>
@@ -198,8 +200,8 @@ if (h.indexOf('access_token') !== -1 || h.indexOf('error=') !== -1 ||
     allowedHosts: true,
     hmr: viteHmr,
     headers: {
-      "X-Frame-Options": "ALLOWALL",
-      "Content-Security-Policy": "frame-ancestors *",
+      "X-Frame-Options": hostingerDev ? "SAMEORIGIN" : "ALLOWALL",
+      "Content-Security-Policy": hostingerDev ? "frame-ancestors 'self'" : "frame-ancestors *",
     },
     watch: {
       ignored: [
@@ -214,11 +216,11 @@ if (h.indexOf('access_token') !== -1 || h.indexOf('error=') !== -1 ||
       strict: false,
     },
     proxy: {
-      [BRAND_LOGO_ASSET_PATH]: {
+      ...(!hostingerDev ? { [BRAND_LOGO_ASSET_PATH]: {
         target: BRAND_LOGO_ASSET_DEV_FALLBACK_ORIGIN,
         changeOrigin: true,
         secure: true,
-      },
+      }} : {}),
       "/api": {
         // The standalone artifact API runs on 18444. The unified Gateway can
         // still override this with API_PORT/FORWARDER_PORT when it owns 8080.
