@@ -78,7 +78,7 @@ export function ownerRequest(action:Action,fields:Fields,companyId:number){
 }
 export function validateCertifiedAging(data:any,asOf:unknown){
   const fail=()=>{throw Error("Respons laporan tidak terverifikasi.")};
-  const cents=(v:unknown)=>{if(typeof v!=="string"||!/^\\d+\\.\\d{2}$/.test(v))return fail();return BigInt(v.replace(".",""));};
+  const cents=(v:unknown)=>{if(typeof v!=="string"||!/^\d+\.\d{2}$/.test(v))return fail();return BigInt(v.replace(".",""));};
   if(!data||data.scope!=="customer_portal"||data.companyId!==1||data.asOf!==asOf||data.businessReportEligible!==true||
     data.reconciled!==true||data.balanced!==true||data.issuanceEventSchemaInstalled!==true||data.coverageGaps!==0||
     data.unrecognizedInvoiceAmount!=="0.00"||data.settlementAnomalies?.duplicate_groups!==0||data.settlementAnomalies?.orphan_batches!==0||
