@@ -154,6 +154,8 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP043 isolated independent evidence review
         run: node --test artifacts/api-server/scripts/cp043-evidence-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
         run: node --test artifacts/api-server/scripts/cp022-migration.postgres-test.mjs
         env:
