@@ -1,0 +1,63 @@
+name: CP-027 exact draft build and typecheck (no deploy)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  candidate-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GIT_COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+      VITE_SUPABASE_URL: https://fixture.invalid
+      VITE_SUPABASE_ANON_KEY: fixture-only-not-a-secret
+      APP_ENV: test
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Confirm exact draft and no credential injection
+        run: |
+          test "$(git rev-parse HEAD)" = "$GIT_COMMIT_SHA"
+          test -z "${GCP_PROJECT_ID:-}${GCP_SECRET_ID:-}${GCP_SECRET_MANAGER_BOOTSTRAP_JSON:-}${DATABASE_URL:-}${DATABASE_URL_DEV:-}"
+          node --version
+          pnpm --version
+      - name: Install exact dependency lockfile
+        run: pnpm install --frozen-lockfile
+      - name: Build workspace libraries
+        run: pnpm run typecheck:libs
+      - name: Build API server (no launch)
+        run: pnpm --filter @workspace/api-server --fail-if-no-match run build
+      - name: Build BizPortal Finance Owner UI
+        run: pnpm --filter @workspace/bizportal --fail-if-no-match run build
+      - name: Build embedded Customer Portal required by SUPER-APP deploy contract
+        run: pnpm --filter @workspace/customer-portal --fail-if-no-match run build
+      - name: Inspect exact build provenance and required artifacts
+        run: |
+          test "$(git rev-parse HEAD)" = "$GIT_COMMIT_SHA"
+          git diff --exit-code -- pnpm-lock.yaml
+          test -s artifacts/api-server/dist/index.mjs
+          node --check artifacts/api-server/dist/index.mjs
+          grep -Fq "$GIT_COMMIT_SHA" artifacts/api-server/dist/index.mjs
+          grep -Fq 'dev-release-preflight' artifacts/api-server/dist/index.mjs
+          test -s artifacts/bizportal/dist/public/index.html
+          test -s artifacts/customer-portal/dist/public/index.html
+          grep -rFl --include='*.js' 'dev-release-preflight' artifacts/bizportal/dist/public
+          sha256sum artifacts/api-server/dist/index.mjs artifacts/bizportal/dist/public/index.html artifacts/customer-portal/dist/public/index.html
+          echo "CP027_EXACT_SHA_ALL_THREE_BUILDS_ARTIFACTS_PASS"
+          echo "CP027_RELEASE_AUTHORITY=NONE; DEV=HOLD; PROD=HOLD"
+      - name: Typecheck API server
+        run: pnpm --filter @workspace/api-server --fail-if-no-match run typecheck
+      - name: Typecheck BizPortal
+        run: pnpm --filter @workspace/bizportal --fail-if-no-match run typecheck
+      - name: Typecheck embedded Customer Portal
+        run: pnpm --filter @workspace/customer-portal --fail-if-no-match run typecheck
