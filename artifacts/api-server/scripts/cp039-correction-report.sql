@@ -1,0 +1,16 @@
+BEGIN READ ONLY;
+SELECT 'CP039_GL|'||decision||'|'||count(*) FROM cp039_review.journal_review GROUP BY decision ORDER BY decision;
+SELECT 'CP039_PREVIEW|JOURNALS|'||count(DISTINCT original_entry_id) FROM cp039_review.reversal_preview;
+SELECT 'CP039_PREVIEW|LINES|'||count(*) FROM cp039_review.reversal_preview;
+SELECT 'CP039_PREVIEW|UNBALANCED|'||count(*) FROM (SELECT original_entry_id FROM cp039_review.reversal_preview GROUP BY original_entry_id HAVING sum(debit) IS DISTINCT FROM sum(credit)) q;
+SELECT 'CP039_HELD|DOCUMENTS|'||count(*) FROM cp039_review.held_document_evidence;
+SELECT 'CP039_HELD|COMPANY_UNKNOWN|'||count(*) FROM cp039_review.held_document_evidence WHERE NOT company_known;
+SELECT 'CP039_HELD|TYPED_PAYMENT|'||count(*) FROM cp039_review.held_document_evidence WHERE typed_payment_candidates>0;
+SELECT 'CP039_HELD|TYPED_EVENT|'||count(*) FROM cp039_review.held_document_evidence WHERE typed_event_candidates>0;
+SELECT 'CP039_HELD|TYPED_GL|'||count(*) FROM cp039_review.held_document_evidence WHERE typed_gl_candidates>0;
+SELECT 'CP039_HELD|ISSUANCE_FIELDS_COMPLETE|'||count(*) FROM cp039_review.held_document_evidence WHERE invoice_status='invoiced' AND invoice_date IS NOT NULL AND has_number AND has_pdf;
+SELECT 'CP039_AR|ADMITTED|'||count(*) FROM cp039_review.held_document_evidence WHERE ar_admission_authorized;
+SELECT 'CP039_AR|AGEING_CERTIFIED|false';
+SELECT 'CP039_GL|REVERSALS_AUTHORIZED|false';
+SELECT 'CP039_BANK|RECONCILIATION_CERTIFIED|false';
+ROLLBACK;
