@@ -12,6 +12,7 @@ on:
       - 'artifacts/api-server/scripts/cp023-*'
       - 'artifacts/api-server/scripts/cp025-*'
       - 'artifacts/api-server/scripts/cp026-*'
+      - 'artifacts/api-server/scripts/cp028-*'
       - 'artifacts/api-server/scripts/cp022-*'
       - 'artifacts/api-server/src/routes/financeGovernance.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
@@ -91,6 +92,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP026 read-only catalog and configuration preflight on isolated schema
         run: node --test artifacts/api-server/scripts/cp026-dev-preflight.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP028 proposed DEV target and role fences in disposable PostgreSQL
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp028-dev-release-fence.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP023 quarantine CP024 evidence triage and exact rollback in disposable PostgreSQL

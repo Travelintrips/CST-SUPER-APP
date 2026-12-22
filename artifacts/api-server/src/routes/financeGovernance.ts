@@ -8,6 +8,7 @@ import { createHash } from "crypto";
 import { db, pool } from "@workspace/db";
 import { getSessionId } from "../lib/auth.js";
 import { inspectCustomerPortalDevSchema,assessCustomerPortalDevConfig } from "../lib/customerPortalDevPreflight.js";
+import { assessCustomerPortalDevReleaseFence,inspectCustomerPortalRuntimeRoleFence } from "../lib/customerPortalDevReleaseFence.js";
 import { prepareCustomerPortalLegacyRecovery,verifyCustomerPortalLegacyRecoverySnapshot } from "../lib/customerPortalLegacyRecovery.js";
 import { triageCustomerPortalLegacySettlements } from "../lib/customerPortalLegacyTriage.js";
 import { auditCustomerPortalLegacySettlements,quarantineCustomerPortalLegacyGroup } from "../lib/customerPortalLegacyRepair.js";
@@ -210,8 +211,10 @@ router.post("/customer-portal/dev-release-preflight",requireFinanceApproveRole,a
     await verifyCustomerPortalOwner(client,context);
     const schema=await inspectCustomerPortalDevSchema(client,context.companyId);
     const config=assessCustomerPortalDevConfig(process.env,process.env.CUSTOMER_PORTAL_EXPECTED_DEV_PROJECT_REF??"");
+    const deploymentSafety=assessCustomerPortalDevReleaseFence(process.env);
+    const runtimeRoleFence=await inspectCustomerPortalRuntimeRoleFence(client,context.companyId);
     await client.query("ROLLBACK");
-    return res.json({schema,config,release:"HOLD",approvalAllowed:false,deploymentAllowed:false});
+    return res.json({schema,config,deploymentSafety,runtimeRoleFence,release:"HOLD",approvalAllowed:false,deploymentAllowed:false});
   }catch(error){await client.query("ROLLBACK");const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");return res.status(auth?403:409).json({code:"CP026_REVIEW_REQUIRED"});}
   finally{client.release()}
 });
