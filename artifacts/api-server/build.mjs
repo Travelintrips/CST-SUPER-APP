@@ -174,6 +174,18 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
     },
   });
 
+  // Isolated HOLD executable is deliberately not the business API entrypoint.
+  await esbuild({
+    entryPoints: [path.resolve(artifactDir, "src/cp029HoldPreview.ts")],
+    outfile: path.join(distDir, "cp029-hold-preview.mjs"),
+    platform: "node",
+    target: "node20",
+    bundle: true,
+    format: "esm",
+    logLevel: "error",
+    define: { "__CP029_BUILD_REVISION__": JSON.stringify(buildRevision) },
+  });
+
   // Custom build summary — no ⚠️ threshold noise.
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
   const outputs = Object.entries(result.metafile.outputs)

@@ -56,6 +56,14 @@ jobs:
           sha256sum artifacts/api-server/dist/index.mjs artifacts/bizportal/dist/public/index.html artifacts/customer-portal/dist/public/index.html
           echo "CP027_EXACT_SHA_ALL_THREE_BUILDS_ARTIFACTS_PASS"
           echo "CP027_RELEASE_AUTHORITY=NONE; DEV=HOLD; PROD=HOLD"
+      - name: Prove CP029 HOLD artifact in isolated network namespace
+        run: |
+          test -s artifacts/api-server/dist/cp029-hold-preview.mjs
+          node --check artifacts/api-server/dist/cp029-hold-preview.mjs
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/repo,readonly" --workdir /repo \
+            -e "CP029_TEST_SHA=$GIT_COMMIT_SHA" node:22.23.3-bookworm-slim \
+            node --test artifacts/api-server/scripts/cp029-built-hold.smoke-test.mjs
       - name: Typecheck API server
         run: pnpm --filter @workspace/api-server --fail-if-no-match run typecheck
       - name: Typecheck BizPortal

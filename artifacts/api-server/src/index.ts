@@ -1,3 +1,4 @@
+import "./lib/cp029RejectBusinessStartup.js";
 import app from "./app";
 import pg from "pg";
 import { logger } from "./lib/logger";

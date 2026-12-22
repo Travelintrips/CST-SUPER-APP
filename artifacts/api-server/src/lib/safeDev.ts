@@ -116,7 +116,18 @@ export function installSafeDevOutboundGuard(): void {
     try {
       parsed = new URL(url);
     } catch {
+      if (process.env.E2E_TEST_MODE === "true") throw new Error("E2E_TEST_MODE: invalid outbound HTTP URL");
       return originalFetch(input, init);
+    }
+
+    // In E2E, even a development storage/maps/AI exception is forbidden.
+    // Prevent local redirects from following to an external destination.
+    if (process.env.E2E_TEST_MODE === "true") {
+      const loopback = ["127.0.0.1", "[::1]"].includes(parsed.hostname);
+      if (!loopback || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+        throw new Error("E2E_TEST_MODE: external HTTP is disabled");
+      }
+      return originalFetch(input, { ...init, redirect: "error" });
     }
 
     const isLocal = parsed.hostname === "localhost"

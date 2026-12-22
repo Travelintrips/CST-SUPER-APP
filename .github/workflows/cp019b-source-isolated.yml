@@ -13,6 +13,10 @@ on:
       - 'artifacts/api-server/scripts/cp025-*'
       - 'artifacts/api-server/scripts/cp026-*'
       - 'artifacts/api-server/scripts/cp028-*'
+      - 'artifacts/api-server/scripts/cp029-*'
+      - 'artifacts/api-server/src/lib/cp029*'
+      - 'artifacts/api-server/src/lib/safeDev.ts'
+      - 'artifacts/api-server/src/lib/e2eSafetyGuard.ts'
       - 'artifacts/api-server/scripts/cp022-*'
       - 'artifacts/api-server/src/routes/financeGovernance.ts'
       - 'artifacts/api-server/scripts/cp019b-*'
@@ -39,6 +43,8 @@ jobs:
         with:
           node-version: 22
       - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-ar.node-test.mjs
+      - name: CP029 strict E2E and business startup fence contracts
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp029-startup-fence.node-test.mjs
   postgres-savepoint:
     runs-on: ubuntu-latest
     timeout-minutes: 8
