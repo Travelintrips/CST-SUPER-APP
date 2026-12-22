@@ -76,6 +76,24 @@ export function ownerRequest(action:Action,fields:Fields,companyId:number){
   if(action==="refund-reconcile"&&(!validRef(fields.reference)||!validAmount(fields.amount)))throw Error("Referensi dan nominal refund wajib valid.");
   return {paymentId:Number(fields.paymentId),mutationId:Number(fields.mutationId),...(action==="refund-reconcile"?{refundReference:fields.reference,amount:fields.amount}:{})};
 }
+export function validateCertifiedAging(data:any,asOf:unknown){
+  const fail=()=>{throw Error("Respons laporan tidak terverifikasi.")};
+  const cents=(v:unknown)=>{if(typeof v!=="string"||!/^\\d+\\.\\d{2}$/.test(v))return fail();return BigInt(v.replace(".",""));};
+  if(!data||data.scope!=="customer_portal"||data.companyId!==1||data.asOf!==asOf||data.businessReportEligible!==true||
+    data.reconciled!==true||data.balanced!==true||data.issuanceEventSchemaInstalled!==true||data.coverageGaps!==0||
+    data.unrecognizedInvoiceAmount!=="0.00"||data.settlementAnomalies?.duplicate_groups!==0||data.settlementAnomalies?.orphan_batches!==0||
+    !Array.isArray(data.rows)||data.rows.length===0||!Array.isArray(data.issues)||data.issues.length!==0)fail();
+  const sums:Record<string,bigint>={current:0n,"1_30":0n,"31_60":0n,"61_90":0n,over_90:0n,unknown:0n};
+  const ids=new Set<number>();let total=0n;
+  for(const row of data.rows){
+    if(!row||!Number.isSafeInteger(row.invoiceId)||row.invoiceId<=0||ids.has(row.invoiceId)||typeof row.number!=="string"||!row.number||
+      row.reconciled!==true||!Object.prototype.hasOwnProperty.call(sums,row.bucket)||cents(row.outstanding)!==cents(row.glAr))fail();
+    ids.add(row.invoiceId);const amount=cents(row.outstanding);sums[row.bucket]+=amount;total+=amount;
+  }
+  for(const k of Object.keys(sums))if(cents(data.buckets?.[k])!==sums[k])fail();
+  if(total!==cents(data.totalOutstanding)||total!==cents(data.glAr)||cents(data.totalDebit)!==cents(data.totalCredit))fail();
+  return data;
+}
 export async function callOwner(action:Action|"capability",body:object,companyId:number,transport=fetch){
   if(companyId!==1)throw Error("Perusahaan tidak diizinkan");
   const response=await transport("/api/accounting/governance/customer-portal/"+action+"?company_id=1",{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -85,6 +103,7 @@ export async function callOwner(action:Action|"capability",body:object,companyId
   else if(action==="legacy-settlement-triage")validateLegacyReview(data);
   else if(action==="aging-gl"){if(data.scope!=="customer_portal"||data.companyId!==1||typeof data.reconciled!=="boolean"||typeof data.balanced!=="boolean"||typeof data.issuanceEventSchemaInstalled!=="boolean"||typeof data.unrecognizedInvoiceAmount!=="string"||!Number.isSafeInteger(data.settlementAnomalies?.duplicate_groups)||data.settlementAnomalies.duplicate_groups<0||!Number.isSafeInteger(data.settlementAnomalies?.orphan_batches)||data.settlementAnomalies.orphan_batches<0||data.reconciled&&(data.businessReportEligible!==true||data.balanced!==true||data.issuanceEventSchemaInstalled!==true||data.unrecognizedInvoiceAmount!=="0.00"||data.settlementAnomalies.duplicate_groups!==0||data.settlementAnomalies.orphan_batches!==0)||!Array.isArray(data.rows)||!Array.isArray(data.issues))throw Error("Respons laporan tidak terverifikasi.");}
   else if(!Number.isSafeInteger(data.journalEntryId)||data.journalEntryId<=0||data.status!==({"recognize-invoice":"posted",reconcile:"posted","refund-reconcile":"refunded","credit-note":"credited","cancel-invoice":"cancelled","correct-fee":"corrected"}[action]))throw Error("Respons jurnal tidak terverifikasi.");
+  if(action==="aging-gl"&&data.businessReportEligible===true)validateCertifiedAging(data,(body as {asOf?:unknown}).asOf);
   return data;
 }
 export default function CustomerPortalFinanceOwner({companyId}:{companyId:number}){
@@ -129,5 +148,36 @@ export default function CustomerPortalFinanceOwner({companyId}:{companyId:number
       <p className="text-sm">Tidak membuat item pengganti, jurnal reversal atau tautan bank. Perlu bukti independen dan persetujuan maintenance terpisah.</p>
     </div>}
     {message&&<p role="status" className="text-sm">{message}</p>}
+  </section>;
+}
+
+/** Separate read-only view; existing capability and report checks remain server enforced. */
+export function VerifiedCustomerPortalAging({companyId}:{companyId:number}){
+  const [date,setDate]=useState(""),[busy,setBusy]=useState(false),[report,setReport]=useState<any>(null),[message,setMessage]=useState("");
+  const guard=useRef(false);
+  async function submit(e:React.FormEvent){
+    e.preventDefault();if(companyId!==1||guard.current||!date)return;
+    guard.current=true;setBusy(true);setReport(null);setMessage("");
+    try{
+      await callOwner("capability",{},companyId);
+      const data=await callOwner("aging-gl",{asOf:date},companyId);
+      setReport(validateCertifiedAging(data,date));
+    }catch{setMessage("Laporan ditahan — akses atau bukti penerbitan dan rekonsiliasi belum terverifikasi.");}
+    finally{guard.current=false;setBusy(false);}
+  }
+  if(companyId!==1)return <p role="status">Pilih perusahaan CST untuk laporan Customer Portal. Tidak ada saldo yang ditampilkan.</p>;
+  return <section aria-label="AR Aging Customer Portal terverifikasi" className="space-y-4">
+    <h2 className="font-semibold">AR Aging Customer Portal — invoice dan GL</h2>
+    <p className="text-sm">Khusus transaksi Customer Portal CST, bukan seluruh piutang perusahaan. Akses Finance Owner diperiksa untuk setiap permintaan.</p>
+    <form onSubmit={submit} className="flex flex-wrap items-end gap-3">
+      <label className="grid gap-1 text-sm">Tanggal laporan<input type="date" required disabled={busy} value={date} onChange={e=>{setDate(e.target.value);setReport(null);setMessage("");}} className="border rounded px-2 py-1 bg-background"/></label>
+      <button type="submit" disabled={busy||!date} className="bg-primary text-primary-foreground rounded px-3 py-2">{busy?"Memeriksa…":"Tampilkan laporan terverifikasi"}</button>
+    </form>
+    {message&&<p role="status">{message}</p>}
+    {report&&<div className="space-y-3 overflow-auto"><p role="status">AR/GL sesuai — {report.asOf}</p>
+      <p>Piutang: IDR {report.totalOutstanding} · GL AR: IDR {report.glAr}</p>
+      <table className="w-full text-sm"><thead><tr><th>Invoice</th><th>Jatuh tempo</th><th>Umur piutang</th><th>Piutang (IDR)</th><th>GL AR (IDR)</th></tr></thead>
+      <tbody>{report.rows.map((r:any)=><tr key={r.invoiceId}><td>{r.number}</td><td>{r.dueDate??"—"}</td><td>{({current:"Belum jatuh tempo","1_30":"1–30 hari","31_60":"31–60 hari","61_90":"61–90 hari",over_90:">90 hari",unknown:"Tidak diketahui"} as Record<string,string>)[r.bucket]}</td><td>{r.outstanding}</td><td>{r.glAr}</td></tr>)}</tbody></table>
+    </div>}
   </section>;
 }

@@ -140,6 +140,14 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
       if(!x.posted){issues.push("UNPOSTED_INVOICE:"+x.sales_document_id);unrecognized+=signed(x.gross_amount);}
     }
   }
+  // Unknown origin is deliberately held, not assumed to be non-Portal.
+  // An invoiced document with no matching dated issuance evidence prevents
+  // certification even if all already-posted journals reconcile.
+  const coverageGaps=issuanceInstalled?(await client.query(`SELECT count(*)::int n FROM sales_documents d
+    WHERE d.company_id=$1 AND d.invoice_status::text='invoiced'
+      AND (d.invoice_date IS NULL OR d.invoice_date<=$2::date)
+      AND NOT EXISTS(SELECT 1 FROM customer_portal_invoice_finance_events x
+        WHERE x.company_id=d.company_id AND x.sales_document_id=d.id AND x.invoice_date<=$2::date)`,[companyId,asOf])).rows[0].n:null;
   if(total!==ledgerAr||ledgerAr!==arGl||debit!==credit)issues.push("AR_GL_TOTAL_MISMATCH");
   // Current snapshot comparison is separate from historical aging and never
   // rewrites AR from today's status into an older reporting date.
@@ -153,5 +161,5 @@ export async function customerPortalAgingAndGl(client:Client,companyId:number,as
   }
   return {companyId,asOf,scope:"customer_portal",settlementAnomalies:legacy,rows,buckets:Object.fromEntries(Object.entries(buckets).map(([k,v])=>[k,decimal(v)])),accounts:accounts.rows,
     issuanceEventSchemaInstalled:issuanceInstalled,unrecognizedInvoiceAmount:decimal(unrecognized),totalOutstanding:decimal(total),glAr:decimal(ledgerAr),totalDebit:decimal(debit),totalCredit:decimal(credit),balanced:debit===credit,
-    reconciled:issues.length===0,businessReportEligible:businessArEvidenceEligible(rows,issuanceEvidence,issues.length===0,issuanceInstalled),issues};
+    reconciled:issues.length===0,coverageGaps,businessReportEligible:coverageGaps===0&&businessArEvidenceEligible(rows,issuanceEvidence,issues.length===0,issuanceInstalled),issues};
 }

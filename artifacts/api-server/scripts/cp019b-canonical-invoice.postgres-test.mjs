@@ -607,6 +607,42 @@ test("CP-019B actual canonical invoice GL adapter on disposable PostgreSQL (no g
     assert.equal(finalGate.totalDebit,finalGate.totalCredit);
     assert.equal((await client.query("select count(*)::int n from accounting_entries where source='sales_invoice' and source_id=907")).rows[0].n,1);
     console.log("CP021_SAME_INVOICE_ISSUE_DP_FINAL_REFUND_CREDIT_NOTE_RECONCILIATION_GATE_PASS gross=100 paid=100 refund=15 credit=10 AR=5");
+    // CP042: demonstrate the report on an isolated, read-only copy of the
+    // actual synthetic E2E cohort, without certifying the mixed legacy fixture.
+    assert.equal(finalGate.businessReportEligible,false);
+    await client.query("SAVEPOINT cp042_clean_cohort");
+    const cohort=[
+      ["accounting_entry_lines","entry_id IN (SELECT id FROM accounting_entries WHERE company_id=1 AND source_module='customer_portal' AND ((source IN ('sales_invoice','sales_return','reversal') AND source_id=907) OR (source='sales_payment' AND source_id IN (960,961)) OR id IN (SELECT journal_entry_id FROM customer_portal_payment_refunds WHERE sales_document_id=907) OR id IN (SELECT journal_entry_id FROM customer_portal_credit_notes WHERE sales_document_id=907)))"],
+      ["accounting_entries","id IN (SELECT entry_id FROM accounting_entry_lines)"],
+      ["sales_documents","id=907"],
+      ["payments","company_id=1 AND ref_kind='sales' AND ref_id=907"],
+      ["customer_payment_finance_events","company_id=1 AND sales_document_id=907"],
+      ["customer_portal_invoice_finance_events","company_id=1 AND sales_document_id=907"],
+      ["customer_portal_settlement_batches","id IN (SELECT settlement_id FROM customer_portal_settlement_items WHERE payment_id IN (960,961))"],
+      ["customer_portal_settlement_items","payment_id IN (960,961)"],
+      ["customer_portal_payment_refunds","company_id=1 AND sales_document_id=907"],
+      ["customer_portal_credit_notes","company_id=1 AND sales_document_id=907"]
+    ];
+    for(const [table,where] of cohort){
+      await client.query(`ALTER TABLE pg_temp.${table} RENAME TO cp042_original_${table}`);
+      await client.query(`CREATE TEMP TABLE ${table} AS SELECT * FROM pg_temp.cp042_original_${table} WHERE ${where}`);
+    }
+    await client.query("ALTER TABLE accounting_entries ADD PRIMARY KEY(id)");
+    const certified=await aging(client,1,"2026-12-24");
+    assert.equal(certified.businessReportEligible,true,JSON.stringify(certified));
+    assert.equal(certified.coverageGaps,0);assert.equal(certified.rows.length,1);
+    assert.equal(certified.totalOutstanding,"5.00");assert.equal(certified.glAr,"5.00");
+    assert.equal(certified.totalDebit,certified.totalCredit);
+    await client.query("INSERT INTO sales_documents SELECT * FROM sales_documents WHERE id=907");
+    await client.query("UPDATE sales_documents SET id=908 WHERE ctid=(SELECT ctid FROM sales_documents WHERE id=907 ORDER BY ctid DESC LIMIT 1)");
+    const incomplete=await aging(client,1,"2026-12-24");
+    assert.equal(incomplete.coverageGaps,1);assert.equal(incomplete.businessReportEligible,false);
+    await client.query("DELETE FROM sales_documents WHERE id=908");
+    await client.query("INSERT INTO customer_portal_invoice_finance_events SELECT * FROM customer_portal_invoice_finance_events");
+    assert.equal((await aging(client,1,"2026-12-24")).businessReportEligible,false);
+    await client.query("ROLLBACK TO SAVEPOINT cp042_clean_cohort; RELEASE SAVEPOINT cp042_clean_cohort");
+    assert.equal((await aging(client,1,"2026-12-24")).businessReportEligible,false);
+    console.log("CP042_ACTUAL_SYNTHETIC_E2E_COHORT_AR5_COVERAGE_DUPLICATE_FAIL_CLOSED_PASS");
     await client.query("SAVEPOINT cp022_legacy_anomaly");
     await client.query(`INSERT INTO customer_portal_settlement_batches(company_id,provider_code,bank_account_id,settlement_date,gross_amount,net_amount,status,canonical_bank_mutation_id,canonical_key)
       VALUES(1,'legacy','8','2026-12-24',10,10,'posted',999,'legacy-orphan-1'),(1,'legacy','8','2026-12-24',10,10,'posted',999,'legacy-orphan-2')`);

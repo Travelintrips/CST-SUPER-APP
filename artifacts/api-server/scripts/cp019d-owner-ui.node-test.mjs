@@ -20,7 +20,7 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     const {createRoot}=require("react-dom/client");
     const out=resolve(tmp,"ui.mjs");
     await build({entryPoints:[resolve(rootDir,"artifacts/bizportal/src/pages/accounting/customer-portal-finance-owner.tsx")],outfile:out,format:"esm",platform:"node",bundle:true,packages:"external"});
-    const {default:Owner,ownerRequest,callOwner,validateLegacyReview}=await import(pathToFileURL(out).href);
+    const {default:Owner,ownerRequest,callOwner,validateLegacyReview,VerifiedCustomerPortalAging,validateCertifiedAging}=await import(pathToFileURL(out).href);
     const requests=[];
     globalThis.fetch=async(url,options)=>{requests.push({url,options});return {ok:true,status:200,json:async()=>({eligible:true})}};
     const root=createRoot(dom.window.document.getElementById("root"));
@@ -71,6 +71,21 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     console.log("CP024_OWNER_UI_READ_ONLY_TRIAGE_HOLD_AND_TAMPERED_RESPONSE_FAIL_CLOSED_PASS");
     await React.act(async()=>root.render(React.createElement(Owner,{companyId:2})));
     assert.equal(document.querySelector("form"),null);
+    await React.act(async()=>root.render(React.createElement(VerifiedCustomerPortalAging,{companyId:2})));
+    assert.equal(document.querySelector("form"),null);
+    await React.act(async()=>root.render(React.createElement(VerifiedCustomerPortalAging,{companyId:1})));
+    assert.ok(document.querySelector('[aria-label="AR Aging Customer Portal terverifikasi"]'));
+    assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+    assert.equal(document.querySelector("table"),null);
+    const certified={scope:"customer_portal",companyId:1,asOf:"2026-12-24",businessReportEligible:true,reconciled:true,balanced:true,issuanceEventSchemaInstalled:true,coverageGaps:0,
+      unrecognizedInvoiceAmount:"0.00",settlementAnomalies:{duplicate_groups:0,orphan_batches:0},issues:[],totalOutstanding:"5.00",glAr:"5.00",totalDebit:"225.00",totalCredit:"225.00",
+      buckets:{current:"5.00","1_30":"0.00","31_60":"0.00","61_90":"0.00",over_90:"0.00",unknown:"0.00"},
+      rows:[{invoiceId:907,number:"CP021-UNPAID",dueDate:"2027-01-21",bucket:"current",outstanding:"5.00",glAr:"5.00",reconciled:true}]};
+    assert.equal(validateCertifiedAging(certified,"2026-12-24"),certified);
+    assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>certified}))).glAr,"5.00");
+    for(const tampered of [{...certified,coverageGaps:1},{...certified,glAr:"6.00"},{...certified,asOf:"2026-12-25"},{...certified,rows:[...certified.rows,...certified.rows]},{...certified,buckets:{...certified.buckets,current:"0.00"}},{...certified,issues:["UNMAPPED_GL"]}])
+      await assert.rejects(callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>tampered})),/tidak terverifikasi/);
+    console.log("CP042_READ_ONLY_AGING_VIEW_SCOPE_AND_EXACT_RESPONSE_CONTRACT_PASS");
     await React.act(async()=>root.unmount());
     const fields={paymentId:"405",mutationId:"207",invoiceId:"904",reference:"REFUND-405",amount:"15.00",creditDate:"2026-12-24",reason:"Fixture"};
     const body=ownerRequest("refund-reconcile",fields,1);
