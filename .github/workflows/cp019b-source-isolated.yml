@@ -23,6 +23,7 @@ on:
       - 'artifacts/api-server/scripts/cp040-*'
       - 'artifacts/api-server/scripts/cp041-*'
       - 'artifacts/api-server/scripts/cp043-*'
+      - 'artifacts/api-server/scripts/cp044-*'
       - 'artifacts/api-server/src/lib/cp041BusinessAgingGate.ts'
       - 'artifacts/api-server/src/routes/reports.ts'
       - 'artifacts/bizportal/src/pages/reports/ar-aging.tsx'
@@ -154,6 +155,10 @@ jobs:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise CP043 isolated independent evidence review
         run: node --test artifacts/api-server/scripts/cp043-evidence-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP044 signed AR/GL historical review
+        run: node --test artifacts/api-server/scripts/cp044-historical-ar-gl-review.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Exercise exact draft migration and rollback on disposable public schema
