@@ -80,12 +80,52 @@ test("CP019D Finance Owner component: real render, explicit capability probe, fa
     const certified={scope:"customer_portal",companyId:1,asOf:"2026-12-24",businessReportEligible:true,reconciled:true,balanced:true,issuanceEventSchemaInstalled:true,coverageGaps:0,
       unrecognizedInvoiceAmount:"0.00",settlementAnomalies:{duplicate_groups:0,orphan_batches:0},issues:[],totalOutstanding:"5.00",glAr:"5.00",totalDebit:"225.00",totalCredit:"225.00",
       buckets:{current:"5.00","1_30":"0.00","31_60":"0.00","61_90":"0.00",over_90:"0.00",unknown:"0.00"},
-      rows:[{invoiceId:907,number:"CP021-UNPAID",dueDate:"2027-01-21",bucket:"current",outstanding:"5.00",glAr:"5.00",reconciled:true}]};
+      rows:[{invoiceId:907,number:"CP021-UNPAID",dueDate:"2027-01-21",daysOverdue:-28,bucket:"current",outstanding:"5.00",glAr:"5.00",reconciled:true}]};
     assert.equal(validateCertifiedAging(certified,"2026-12-24"),certified);
     assert.equal((await callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>certified}))).glAr,"5.00");
     for(const tampered of [{...certified,coverageGaps:1},{...certified,glAr:"6.00"},{...certified,asOf:"2026-12-25"},{...certified,rows:[...certified.rows,...certified.rows]},{...certified,buckets:{...certified.buckets,current:"0.00"}},{...certified,issues:["UNMAPPED_GL"]}])
       await assert.rejects(callOwner("aging-gl",{asOf:"2026-12-24"},1,async()=>({ok:true,json:async()=>tampered})),/tidak terverifikasi/);
     console.log("CP042_READ_ONLY_AGING_VIEW_SCOPE_AND_EXACT_RESPONSE_CONTRACT_PASS");
+    const wrongAge={...certified,rows:[{...certified.rows[0],dueDate:"2026-11-24",daysOverdue:30}]};
+    assert.throws(()=>validateCertifiedAging(wrongAge,"2026-12-24"),/tidak terverifikasi/);
+    assert.throws(()=>validateCertifiedAging({...certified,asOf:"2026-02-30"},"2026-02-30"),/tidak terverifikasi/);
+    const setDate=async(value)=>React.act(async()=>{
+      const input=document.querySelector('input[type="date"]');
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,"value").set.call(input,value);
+      input.dispatchEvent(new dom.window.Event("input",{bubbles:true}));
+      input.dispatchEvent(new dom.window.Event("change",{bubbles:true}));
+    });
+    await setDate("2026-12-24");
+    assert.equal(document.querySelector('button[type="submit"]').disabled,false);
+    const reportRequests=[];let mode="pass";
+    globalThis.fetch=async(url,options)=>{
+      reportRequests.push({url,options});
+      if(url.includes("/capability"))return {ok:mode!=="forbidden",status:mode==="forbidden"?403:200,json:async()=>({eligible:true})};
+      return mode==="held"?{ok:false,status:409}: {ok:true,status:200,json:async()=>mode==="tampered"?wrongAge:certified};
+    };
+    await React.act(async()=>document.querySelector('button[type="submit"]').click());
+    assert.equal(reportRequests.length,2);
+    assert.equal(reportRequests[0].url,"/api/accounting/governance/customer-portal/capability?company_id=1");
+    assert.equal(reportRequests[1].url,"/api/accounting/governance/customer-portal/aging-gl?company_id=1");
+    assert.deepEqual(JSON.parse(reportRequests[1].options.body),{asOf:"2026-12-24"});
+    assert.match(document.querySelector("table").textContent,/CP021-UNPAID/);
+    assert.match(document.querySelector("table").textContent,/5\.00/);
+    await setDate("2026-12-25");assert.equal(document.querySelector("table"),null);
+    await setDate("2026-12-24");
+    for(const m of ["held","tampered","forbidden"]){
+      mode=m;const n=reportRequests.length;
+      await React.act(async()=>document.querySelector('button[type="submit"]').click());
+      assert.equal(reportRequests.length-n,m==="forbidden"?1:2);
+      assert.equal(document.querySelector("table"),null);
+      assert.match(document.querySelector('[role="status"]').textContent,/Laporan ditahan/);
+    }
+    mode="pass";await React.act(async()=>document.querySelector('button[type="submit"]').click());
+    assert.ok(document.querySelector("table"));
+    await React.act(async()=>root.render(React.createElement(VerifiedCustomerPortalAging,{companyId:2})));
+    assert.equal(document.querySelector("table"),null);assert.equal(document.querySelector("form"),null);
+    await React.act(async()=>root.render(React.createElement(VerifiedCustomerPortalAging,{companyId:1})));
+    assert.equal(document.querySelector("table"),null);assert.equal(document.querySelector('button[type="submit"]').disabled,true);
+    console.log("CP043_OWNER_AGING_DATE_SUBMIT_POSITIVE_HTTP409_403_WRONG_BUCKET_SCOPE_RESET_PASS");
     await React.act(async()=>root.unmount());
     const fields={paymentId:"405",mutationId:"207",invoiceId:"904",reference:"REFUND-405",amount:"15.00",creditDate:"2026-12-24",reason:"Fixture"};
     const body=ownerRequest("refund-reconcile",fields,1);

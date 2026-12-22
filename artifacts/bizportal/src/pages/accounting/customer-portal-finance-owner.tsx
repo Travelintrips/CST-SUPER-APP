@@ -76,10 +76,11 @@ export function ownerRequest(action:Action,fields:Fields,companyId:number){
   if(action==="refund-reconcile"&&(!validRef(fields.reference)||!validAmount(fields.amount)))throw Error("Referensi dan nominal refund wajib valid.");
   return {paymentId:Number(fields.paymentId),mutationId:Number(fields.mutationId),...(action==="refund-reconcile"?{refundReference:fields.reference,amount:fields.amount}:{})};
 }
+const calendarDay=(v:unknown):v is string=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v+"T00:00:00Z"))&&new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v;
 export function validateCertifiedAging(data:any,asOf:unknown){
   const fail=()=>{throw Error("Respons laporan tidak terverifikasi.")};
   const cents=(v:unknown)=>{if(typeof v!=="string"||!/^\d+\.\d{2}$/.test(v))return fail();return BigInt(v.replace(".",""));};
-  if(!data||data.scope!=="customer_portal"||data.companyId!==1||data.asOf!==asOf||data.businessReportEligible!==true||
+  if(!calendarDay(asOf)||!data||data.scope!=="customer_portal"||data.companyId!==1||data.asOf!==asOf||data.businessReportEligible!==true||
     data.reconciled!==true||data.balanced!==true||data.issuanceEventSchemaInstalled!==true||data.coverageGaps!==0||
     data.unrecognizedInvoiceAmount!=="0.00"||data.settlementAnomalies?.duplicate_groups!==0||data.settlementAnomalies?.orphan_batches!==0||
     !Array.isArray(data.rows)||data.rows.length===0||!Array.isArray(data.issues)||data.issues.length!==0)fail();
@@ -88,6 +89,10 @@ export function validateCertifiedAging(data:any,asOf:unknown){
   for(const row of data.rows){
     if(!row||!Number.isSafeInteger(row.invoiceId)||row.invoiceId<=0||ids.has(row.invoiceId)||typeof row.number!=="string"||!row.number||
       row.reconciled!==true||!Object.prototype.hasOwnProperty.call(sums,row.bucket)||cents(row.outstanding)!==cents(row.glAr))fail();
+    if(row.dueDate!==null&&!calendarDay(row.dueDate))fail();
+    const days=row.dueDate===null?null:(Date.parse(String(asOf)+"T00:00:00Z")-Date.parse(row.dueDate+"T00:00:00Z"))/86400000;
+    const expectedBucket=days===null?"unknown":days<=0?"current":days<=30?"1_30":days<=60?"31_60":days<=90?"61_90":"over_90";
+    if(row.daysOverdue!==days||row.bucket!==expectedBucket)fail();
     ids.add(row.invoiceId);const amount=cents(row.outstanding);sums[row.bucket]+=amount;total+=amount;
   }
   for(const k of Object.keys(sums))if(cents(data.buckets?.[k])!==sums[k])fail();
@@ -153,10 +158,13 @@ export default function CustomerPortalFinanceOwner({companyId}:{companyId:number
 
 /** Separate read-only view; existing capability and report checks remain server enforced. */
 export function VerifiedCustomerPortalAging({companyId}:{companyId:number}){
+  return <ScopedCustomerPortalAging key={companyId} companyId={companyId}/>;
+}
+function ScopedCustomerPortalAging({companyId}:{companyId:number}){
   const [date,setDate]=useState(""),[busy,setBusy]=useState(false),[report,setReport]=useState<any>(null),[message,setMessage]=useState("");
   const guard=useRef(false);
   async function submit(e:React.FormEvent){
-    e.preventDefault();if(companyId!==1||guard.current||!date)return;
+    e.preventDefault();if(companyId!==1||guard.current||!calendarDay(date))return;
     guard.current=true;setBusy(true);setReport(null);setMessage("");
     try{
       await callOwner("capability",{},companyId);
@@ -171,7 +179,7 @@ export function VerifiedCustomerPortalAging({companyId}:{companyId:number}){
     <p className="text-sm">Khusus transaksi Customer Portal CST, bukan seluruh piutang perusahaan. Akses Finance Owner diperiksa untuk setiap permintaan.</p>
     <form onSubmit={submit} className="flex flex-wrap items-end gap-3">
       <label className="grid gap-1 text-sm">Tanggal laporan<input type="date" required disabled={busy} value={date} onChange={e=>{setDate(e.target.value);setReport(null);setMessage("");}} className="border rounded px-2 py-1 bg-background"/></label>
-      <button type="submit" disabled={busy||!date} className="bg-primary text-primary-foreground rounded px-3 py-2">{busy?"Memeriksa…":"Tampilkan laporan terverifikasi"}</button>
+      <button type="submit" disabled={busy||!calendarDay(date)} className="bg-primary text-primary-foreground rounded px-3 py-2">{busy?"Memeriksa…":"Tampilkan laporan terverifikasi"}</button>
     </form>
     {message&&<p role="status">{message}</p>}
     {report&&<div className="space-y-3 overflow-auto"><p role="status">AR/GL sesuai — {report.asOf}</p>
