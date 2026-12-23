@@ -727,7 +727,8 @@ paymentsWebhookRouter.post("/paylabs/webhook", async (req, res) => {
         ...(webhookPaymentMethod ? { paymentMethod: webhookPaymentMethod } : {}),
         companyId: webhookCompanyId,
       })
-      .where(eq(paymentsTable.id, payment.id));
+      // A stale non-paid callback must not reverse or overwrite a confirmed payment.
+      .where(sql`${paymentsTable.id} = ${payment.id} AND ${paymentsTable.status} = 'pending'`);
   }
 
   if (paidTransition) {
@@ -748,9 +749,11 @@ paymentsWebhookRouter.post("/paylabs/webhook", async (req, res) => {
           console.warn(`[payments] sales invoice posting pending recovery for payment #${payment.id}`);
         }
       }
-      void recalculatePaymentStatus(payment.refId, "sales_order").catch(
-        (e: unknown) => console.warn("[payments] recalculatePaymentStatus failed (paylabs webhook)", e)
-      );
+      if (shouldRunCustomerPortalLegacyFinanceWrites()) {
+        void recalculatePaymentStatus(payment.refId, "sales_order").catch(
+          (e: unknown) => console.warn("[payments] recalculatePaymentStatus failed (paylabs webhook)", e)
+        );
+      }
       if (salesDoc?.logisticOrderId && Number(salesDoc.grandTotal) > 0 && Number(payment.amount) >= Number(salesDoc.grandTotal)) {
         void transitionLogisticOrderStatus(salesDoc.logisticOrderId, "Payment Received", {
           source: "paylabs:webhook",
@@ -771,16 +774,18 @@ paymentsWebhookRouter.post("/paylabs/webhook", async (req, res) => {
         notes: `Pembayaran lunas via Paylabs (merchantTradeNo: ${merchantTradeNo})`,
       }).catch((e: unknown) => console.warn("auto Payment Received transition failed (Paylabs webhook/logistic)", e));
     }
-    const paymentPosted = await postPaymentReceived({
-      paymentId: payment.id,
-      refKind: payment.refKind,
-      refDocNumber: payment.refDocNumber,
-      amount: Number(payment.amount),
-      paymentMethod: webhookPaymentMethod ?? payment.paymentMethod ?? undefined,
-      companyId: webhookCompanyId,
-    });
-    if (!paymentPosted) {
-      console.warn(`[payments] payment journal posting pending recovery for payment #${payment.id}`);
+    if (shouldRunCustomerPortalLegacyFinanceWrites()) {
+      const paymentPosted = await postPaymentReceived({
+        paymentId: payment.id,
+        refKind: payment.refKind,
+        refDocNumber: payment.refDocNumber,
+        amount: Number(payment.amount),
+        paymentMethod: webhookPaymentMethod ?? payment.paymentMethod ?? undefined,
+        companyId: webhookCompanyId,
+      });
+      if (!paymentPosted) {
+        console.warn(`[payments] payment journal posting pending recovery for payment #${payment.id}`);
+      }
     }
   }
 
@@ -837,9 +842,11 @@ router.post("/:id/simulate-paid", async (req, res) => {
           console.warn(`[payments] sales invoice posting pending recovery for payment #${payment.id}`);
         }
       }
-      void recalculatePaymentStatus(payment.refId, "sales_order").catch(
-        (e: unknown) => console.warn("[payments] recalculatePaymentStatus failed (simulate-paid)", e)
-      );
+      if (shouldRunCustomerPortalLegacyFinanceWrites()) {
+        void recalculatePaymentStatus(payment.refId, "sales_order").catch(
+          (e: unknown) => console.warn("[payments] recalculatePaymentStatus failed (simulate-paid)", e)
+        );
+      }
       if (salesDoc2?.logisticOrderId && Number(salesDoc2.grandTotal) > 0 && Number(payment.amount) >= Number(salesDoc2.grandTotal)) {
         void transitionLogisticOrderStatus(salesDoc2.logisticOrderId, "Payment Received", {
           source: "paylabs:simulate-paid",
@@ -860,7 +867,7 @@ router.post("/:id/simulate-paid", async (req, res) => {
       }).catch((e: unknown) => console.warn("auto Payment Received transition failed (simulate-paid/logistic)", e));
     }
   }
-  if (payment.status !== "paid") {
+  if (confirmation.firstPaidTransition && shouldRunCustomerPortalLegacyFinanceWrites()) {
     const paymentPosted = await postPaymentReceived({
       paymentId: payment.id,
       refKind: payment.refKind,

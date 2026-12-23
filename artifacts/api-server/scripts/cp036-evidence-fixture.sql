@@ -1,0 +1,16 @@
+CREATE TABLE public.cp036_invoice_evidence(id int,has_number boolean,has_pdf boolean,tenant_audit_collision boolean,alternate_ref_candidate boolean,accounting_payment_candidate boolean);
+CREATE TABLE public.cp036_entry_evidence(id int,source_table text,is_voided boolean,is_reversed boolean);
+CREATE TABLE public.cp036_batch_evidence(id bigint,net_amount numeric,mdr_amount numeric,fixed_fee_amount numeric,fee_tax_amount numeric);
+CREATE TABLE public.cp036_bank_evidence(id int,company_id int,owner_company_id int,amount numeric,credit_amount numeric,debit_amount numeric,direction text,status text,reconciliation_status text,accounting_posted boolean,journal_entry_id int,matched_payment_id int,suspected_duplicate boolean);
+CREATE TABLE public.cp036_company_evidence(id int,active boolean);
+INSERT INTO public.cp036_invoice_evidence VALUES (101,true,true,false,false,false),(102,false,false,true,false,false),(103,false,false,false,false,false);
+INSERT INTO public.cp036_company_evidence VALUES(1,true),(2,true);
+INSERT INTO public.payments VALUES(1,1,'sales',101,'paid',100);
+INSERT INTO public.customer_payment_finance_events VALUES (1,1,'customer_portal','payment_confirmed',1,101,100,'IDR');
+INSERT INTO public.accounting_entries VALUES (2,1,1,'2026-12-22','posted','sales_payment',1,'central_finance','payment:1',100,100);
+INSERT INTO public.accounting_entry_lines VALUES (3,2,11,1,100,0),(4,2,12,1,0,100);
+INSERT INTO public.cp036_entry_evidence VALUES(1,'sales_documents',false,false),(2,'payments',false,false);
+INSERT INTO public.customer_portal_settlement_batches VALUES (1,1,'posted',100,2,1);
+INSERT INTO public.customer_portal_settlement_items VALUES (1,1,1,100,'active');
+INSERT INTO public.cp036_batch_evidence VALUES (1,98,2,0,0);
+INSERT INTO public.cp036_bank_evidence VALUES (1,1,1,98,98,0,'IN','matched','reconciled',true,2,1,false);

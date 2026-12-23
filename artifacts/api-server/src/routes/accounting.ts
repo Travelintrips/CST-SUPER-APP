@@ -958,6 +958,7 @@ router.patch("/entries/:id", async (req, res) => {
 
   const companyId = resolveCompanyId(req);
   if (!await assertCompanyAccess(entry.companyId, companyId, req, res, { resourceType: "accounting_entry", resourceId: id })) return;
+  if(entry.sourceModule==="customer_portal")return res.status(409).json({code:"CP020_CANONICAL_JOURNAL_OWNER_ONLY",message:"Jurnal kanonis Customer Portal hanya dapat dikoreksi melalui Finance Owner."});
   if (entry.source !== "manual" || entry.status !== "draft") {
     return res.status(409).json({
       message: "Hanya jurnal manual berstatus draft yang dapat diedit. Jurnal posted harus dikoreksi dengan reversal.",
@@ -1033,6 +1034,9 @@ router.patch("/entries/:id", async (req, res) => {
     return res.status(400).json({ message: "Ada COA yang tidak aktif atau bukan milik perusahaan ini" });
   }
 
+  if (entry.companyId == null || !Number.isSafeInteger(entry.companyId) || entry.companyId <= 0) {
+    return res.status(409).json({ code: "JOURNAL_COMPANY_UNVERIFIED", message: "Identitas perusahaan jurnal belum terverifikasi." });
+  }
   const oldLines = await db
     .select()
     .from(accountingEntryLinesTable)
@@ -1058,6 +1062,7 @@ router.patch("/entries/:id", async (req, res) => {
       await tx.insert(accountingEntryLinesTable).values(
         normalizedLines.map((line) => ({
           entryId: id,
+          companyId: entry.companyId,
           accountId: line.accountId,
           debit: line.debit.toFixed(2),
           credit: line.credit.toFixed(2),
@@ -2734,6 +2739,7 @@ router.post("/entries/:id/reverse", async (req, res) => {
   if (!entry) return res.status(404).json({ message: "Entri tidak ditemukan" });
   // IDOR guard
   if (!await assertCompanyAccess(entry.companyId, companyId, req, res, { resourceType: "accounting_entry", resourceId: id })) return;
+  if(entry.sourceModule==="customer_portal")return res.status(409).json({code:"CP020_CANONICAL_JOURNAL_OWNER_ONLY",message:"Jurnal kanonis Customer Portal hanya dapat dikoreksi melalui Finance Owner."});
 
   // The correction flow creates the draft before asking for the reversal. If
   // the reversal fails, return a server-verified draft identity so the UI can
@@ -2950,6 +2956,7 @@ router.patch("/entries/:id/status", async (req, res) => {
   // IDOR guard
   const companyIdCheck = resolveCompanyId(req);
   if (!await assertCompanyAccess(entry.companyId, companyIdCheck, req, res, { resourceType: "accounting_entry", resourceId: id })) return;
+  if(entry.sourceModule==="customer_portal")return res.status(409).json({code:"CP020_CANONICAL_JOURNAL_OWNER_ONLY",message:"Jurnal kanonis Customer Portal hanya dapat dikoreksi melalui Finance Owner."});
 
   // ── SAP HARDENING FASE 1: Immutable Ledger Guard ─────────────────────────
   const lockCheck = await checkEntryLocked(id);

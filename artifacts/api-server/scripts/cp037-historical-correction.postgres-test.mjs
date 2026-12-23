@@ -1,0 +1,54 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import {readFile} from "node:fs/promises";
+const {Client}=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json")("pg");
+const opts={host:"127.0.0.1",port:55433,user:"cp019b_fixture",password:"cp019b-fixture-only",ssl:false};
+const read=async name=>readFile(new URL(name,import.meta.url),"utf8");
+const flatten=r=>(Array.isArray(r)?r:[r]).flatMap(x=>(x.rows??[]).map(y=>Object.values(y)[0]));
+test("CP037 isolated review requires corroborating QA identity and never posts AR",async()=>{
+ const admin=new Client({...opts,database:"cp019b_fixture"});await admin.connect();
+ let db,created=false;
+ try{
+  assert.equal((await admin.query("select current_database() db")).rows[0].db,"cp019b_fixture");
+  await admin.query("create database cp037_fixture");created=true;
+  db=new Client({...opts,database:"cp037_fixture"});await db.connect();
+  await db.query(await read("./cp035-evidence-fixture.sql"));
+  await db.query(await read("./cp037-evidence-fixture.sql"));
+  const audit=await read("./cp037-historical-correction-plan.sql");
+  const check=async()=>flatten(await db.query(audit));
+  const expect=async s=>assert.ok((await check()).includes(s),s);
+  const hash=async()=> (await db.query("select md5(string_agg(to_jsonb(d)::text,'' order by id)) h from sales_documents d")).rows[0].h;
+  const before=await hash();
+  await expect("CP037_DOCUMENT|QA_CFCP6C_CORROBORATED|1");
+  await expect("CP037_DOCUMENT|UNCLASSIFIED_HOLD|2");
+  await expect("CP037_BANK|REFERENCE_AND_AMOUNT|0");
+  await expect("CP037_AR_RECONSTRUCTION_AUTHORIZED|false");
+  await db.query("update cp037_payment_provenance set raw_cfcp6c=false where id=1");
+  await expect("CP037_DOCUMENT|UNCLASSIFIED_HOLD|3");
+  await db.query("update cp037_payment_provenance set raw_cfcp6c=true where id=1; insert into payments values(3,2,'sales',101,'paid',10)");
+  await expect("CP037_DOCUMENT|UNCLASSIFIED_HOLD|3");
+  await db.query("delete from payments where id=3; insert into payments values(4,1,'sales',101,'pending',10)");
+  await expect("CP037_DOCUMENT|UNCLASSIFIED_HOLD|3");
+  await db.query("delete from payments where id=4");
+  await expect("CP037_DOCUMENT|QA_CFCP6C_CORROBORATED|1");
+  await db.query("insert into cp037_payment_provenance select * from cp037_payment_provenance where id=1");
+  await assert.rejects(db.query(audit),/CP037_DUPLICATE_OR_NULL_ID/);await db.query("rollback");
+  assert.equal(await hash(),before);
+  assert.equal((await db.query("select count(*)::int n from ar_subledger")).rows[0].n,0);
+  console.log("CP037_QA_PROVENANCE_AND_ROLLBACK_ONLY_PASS");
+ }finally{if(db)await db.end();if(created)await admin.query("drop database cp037_fixture");await admin.end();}
+});
+test("CP037 manual issuance metadata shares atomic status update; no status-only writer",async()=>{
+ const service=await read("../src/lib/services/invoiceStatusService.ts");
+ const sales=await read("../src/routes/sales.ts");
+ const mark=service.slice(service.indexOf("export async function markSalesInvoiced"),service.indexOf("export async function markSalesReadyToInvoice"));
+ assert.match(mark,/source !== "manual"/);
+ assert.match(mark,/!complete\(issuance\)/);
+ assert.match(mark,/!complete\(row\)/);
+ assert.match(mark,/\.set\(\{ invoiceStatus: "invoiced", invoiceNumber: issuance\.invoiceNumber,\s*invoiceDate: issuance\.invoiceDate, dueDate: issuance\.dueDate/);
+ assert.match(mark,/eq\(salesDocumentsTable\.invoiceStatus, row\.invoiceStatus\)/);
+ assert.match(sales,/markSalesInvoiced\(id, "manual", \{\s*companyId: doc\.companyId, invoiceNumber, invoiceDate, dueDate/);
+ assert.match(sales,/else if \(action !== "mark_invoiced"\)/);
+ console.log("CP037_MANUAL_ISSUANCE_ATOMIC_SOURCE_CONTRACT_PASS");
+});

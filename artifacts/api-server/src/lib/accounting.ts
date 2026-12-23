@@ -319,6 +319,9 @@ function round2(n: number): number {
 // exists on the root database instance. Accounting only needs the shared query
 // builder surface, so omit that root-only property and keep db/tx compatible.
 export type DbClient = Omit<typeof db, "$client">;
+// Query-only structural surface shared by the canonical engine and a
+// Drizzle wrapper over the caller-owned pg transaction.
+export type AtomicPostingClient = Pick<DbClient, "select" | "insert" | "update" | "execute">;
 
 /**
  * Atomic sequence counter via UPSERT — aman terhadap race condition concurrency.
@@ -331,10 +334,11 @@ export type DbClient = Omit<typeof db, "$client">;
  * journal_sequences dari accounting_entries yang ada agar tidak tabrakan.
  */
 async function _nextEntryNumber(
-  client: DbClient,
+  client: AtomicPostingClient,
   journalCode: string,
   source?: string,
   companyId?: number | null,
+  strictAtomic = false,
 ): Promise<string> {
   const year = new Date().getFullYear();
   const prefix = (source === "manual" || !source) ? "JE" : journalCode;
@@ -354,6 +358,7 @@ async function _nextEntryNumber(
       .toString().padStart(6, "0");
     return `${prefix}/${year}/${seq}`;
   } catch (seqErr) {
+    if (strictAtomic) throw seqErr;
     // Fallback ke MAX-based jika tabel journal_sequences belum siap (migration in progress).
     // PENTING: gunakan `db` global, BUKAN `client` — jika `client` adalah transaction
     // yang sedang abort (INSERT gagal → transaction poisoned), semua query berikutnya
@@ -374,11 +379,24 @@ async function _nextEntryNumber(
  * Core posting logic — menggunakan `client` (db global atau tx dalam transaction).
  * Jangan export langsung; gunakan `postEntry` atau `postIntercompanyPair`.
  */
+/** Shared lock on the actual CP accounting period row. A close operation's
+ * UPDATE must wait until posting commits; absent row/override cannot authorize. */
+export async function lockCustomerPortalPostingPeriod(client:AtomicPostingClient,companyId:number,date:Date){
+  if(companyId!==1||!Number.isFinite(date.valueOf()))throw Error("CP020_PERIOD_SCOPE_INVALID");
+  const year=date.getUTCFullYear(),month=date.getUTCMonth()+1;
+  const result=await client.execute(sql`SELECT is_closed,override_allowed FROM financial_periods
+    WHERE company_id=${companyId} AND year=${year} AND month=${month} FOR SHARE`);
+  const row=result.rows[0];
+  if(result.rows.length!==1||typeof row?.is_closed!=="boolean")throw Error("CP020_PERIOD_UNDEFINED");
+  if(row.is_closed)throw Error(`PERIOD_CLOSED: CP fiscal period ${year}-${String(month).padStart(2,"0")} sudah ditutup.`);
+}
+
 async function _postEntryCore(
-  client: DbClient,
+  client: AtomicPostingClient,
   input: PostingInput,
   journalCode: string,
   initialStatus: "posted" | "draft" | "pending_approval" = "posted",
+  strictAtomic = false,
 ): Promise<typeof accountingEntriesTable.$inferSelect> {
   if (input.lines.length === 0) {
     throw new Error("Journal entry must have at least one line");
@@ -400,6 +418,31 @@ async function _postEntryCore(
   const resumeExistingDraft = async (
     existing: typeof accountingEntriesTable.$inferSelect,
   ): Promise<typeof accountingEntriesTable.$inferSelect> => {
+    if (strictAtomic) {
+      // Never promote a historical draft or silently reuse a voided/mismatched
+      // entry. Confirm the actual line signature in the caller transaction.
+      const lines = await client.select({
+        companyId: accountingEntryLinesTable.companyId,
+        accountId: accountingEntryLinesTable.accountId,
+        debit: accountingEntryLinesTable.debit,
+        credit: accountingEntryLinesTable.credit,
+      }).from(accountingEntryLinesTable).where(eq(accountingEntryLinesTable.entryId, existing.id));
+      const signature = (items: Array<{accountId: number; debit: number | string | null; credit: number | string | null}>) =>
+        items.map(l => [l.accountId, Number(l.debit).toFixed(2), Number(l.credit).toFixed(2)].join(":")).sort().join("|");
+      if (existing.status !== "posted" || existing.companyId !== input.companyId ||
+          existing.journalId !== input.journalId || existing.ref !== (input.ref ?? null) ||
+          String(existing.date) !== input.date.toISOString().slice(0,10) ||
+          (input.sourceEventId != null && existing.sourceEventId !== input.sourceEventId) ||
+          (input.sourceModule != null && existing.sourceModule !== input.sourceModule) ||
+          (input.bankAccountId != null && String(existing.bankAccountId) !== String(input.bankAccountId)) ||
+          (input.paymentProvider != null && existing.paymentProvider !== input.paymentProvider) ||
+          Number(existing.totalDebit) !== round2(input.lines.reduce((sum,l)=>sum+l.debit,0)) ||
+          Number(existing.totalCredit) !== round2(input.lines.reduce((sum,l)=>sum+l.credit,0)) ||
+          lines.length !== input.lines.length || lines.some(l => l.companyId !== existing.companyId) || signature(lines) !== signature(input.lines)) {
+        throw new Error("CUSTOMER_PORTAL_JOURNAL_REPLAY_CONFLICT");
+      }
+      return existing;
+    }
     if (initialStatus !== "posted" || existing.status !== "draft") return existing;
 
     const loadFinancialSignature = async (entryId: number) => {
@@ -538,7 +581,9 @@ async function _postEntryCore(
   const PERIOD_LOCK_EXEMPT_SOURCES = new Set([
     "closing_entry", "reversal", "bank_reconciliation_void",
   ]);
-  if (input.companyId && input.date && !PERIOD_LOCK_EXEMPT_SOURCES.has(source)) {
+  if(strictAtomic&&input.sourceModule==="customer_portal"){
+    await lockCustomerPortalPostingPeriod(client,requireAccountingCompanyId(input.companyId),input.date);
+  }else if (input.companyId && input.date && (strictAtomic || !PERIOD_LOCK_EXEMPT_SOURCES.has(source))) {
     try {
       const d = input.date;
       const year  = d.getFullYear();
@@ -559,7 +604,7 @@ async function _postEntryCore(
     } catch (err) {
       // Jika error adalah period-closed (kita throw sendiri), re-throw.
       // Jika error adalah DB error (tabel belum ada dll), lanjutkan saja.
-      if (err instanceof Error && err.message.startsWith("PERIOD_CLOSED:")) throw err;
+      if (strictAtomic || (err instanceof Error && err.message.startsWith("PERIOD_CLOSED:"))) throw err;
       logger.warn({ err }, "[_postEntryCore] Period lock check failed (non-fatal on DB error) — proceeding");
     }
   }
@@ -577,7 +622,7 @@ async function _postEntryCore(
   const totalDebit  = round2(input.lines.reduce((s, l) => s + (l.debit  ?? 0), 0));
   const totalCredit = round2(input.lines.reduce((s, l) => s + (l.credit ?? 0), 0));
 
-  const entryNumber = await _nextEntryNumber(client, journalCode, input.source, input.companyId);
+  const entryNumber = await _nextEntryNumber(client, journalCode, input.source, input.companyId, strictAtomic);
   const dateStr = input.date.toISOString().split("T")[0]!;
 
   const entryValues = {
@@ -633,6 +678,7 @@ async function _postEntryCore(
         attempt,
       }, "_postEntryCore INSERT failed — full PG error");
 
+      if (strictAtomic) throw insertErr;
       if (pgCode === "22P02" && !enumPatchedOnce) {
         // PostgreSQL 22P02 = invalid input value for enum — self-heal once.
         enumPatchedOnce = true;
@@ -691,6 +737,7 @@ async function _postEntryCore(
         journalCode,
         input.source,
         input.companyId,
+        strictAtomic,
       );
       logger.warn({ attempt: attempt + 1, newNum: currentEntryNumber }, "postEntry: entry_number conflict, retrying with new number");
     }
@@ -703,6 +750,7 @@ async function _postEntryCore(
   await client.insert(accountingEntryLinesTable).values(
     input.lines.map((l) => ({
       entryId: entry!.id,
+      companyId: entryValues.companyId,
       accountId: l.accountId,
       description: l.description ?? null,
       debit: String(round2(Number(l.debit) || 0)),
@@ -710,16 +758,37 @@ async function _postEntryCore(
     })),
   );
 
-  // Promote entry from 'draft' to target status now that lines are safely inserted.
-  // trg_block_posted_entry_update allows draft→posted/pending_approval transitions.
-  if (initialStatus !== "draft") {
-    await client
-      .update(accountingEntriesTable)
-      .set({ status: initialStatus as "posted" })
-      .where(eq(accountingEntriesTable.id, entry!.id));
+  if (strictAtomic) {
+    // The consumer must not leak audit/checksum writes outside its savepoint.
+    // Use the same client and propagate any SQL failure. No implicit global
+    // outbox, lock, migration, or background spot-check is triggered here.
+    const period = input.date.toISOString().slice(0, 7);
+    const payload = JSON.stringify({
+      entryNumber: entry.entryNumber, source, sourceId, totalDebit, totalCredit,
+    });
+    const checksum = createHash("sha256").update(JSON.stringify({
+      entryNumber: entry.entryNumber, source, sourceId, totalDebit, totalCredit,
+      companyId: requireAccountingCompanyId(input.companyId), date: dateStr,
+    })).digest("hex");
+    // CST-DEV has a BEFORE UPDATE guard on any posted entry. Persist
+    // the checksum and final status in a single draft->posted transition.
+    await client.execute(sql`
+      UPDATE accounting_entries SET checksum_hash=${checksum},status=${initialStatus} WHERE id=${entry.id} AND status='draft'
+    `);
     entry = { ...entry!, status: initialStatus as "posted" };
+    await client.execute(sql`
+      INSERT INTO ledger_events (company_id,event_type,period,entry_id,actor,payload)
+      VALUES (${requireAccountingCompanyId(input.companyId)},${source === "reversal" ? "REVERSE" : "POST"},${period},
+              ${entry.id},${input.createdById ?? null},${payload}::jsonb)
+    `);
+    return entry;
   }
 
+  // Legacy posting remains unchanged; strict posting never updates a posted entry.
+  if (initialStatus !== "draft") {
+    await client.update(accountingEntriesTable).set({ status: initialStatus as "posted" }).where(eq(accountingEntriesTable.id, entry!.id));
+    entry = { ...entry!, status: initialStatus as "posted" };
+  }
   // Emit POST ledger event without awaiting it. It intentionally uses global
   // db rather than the caller's transaction client so an audit-event failure
   // cannot poison the posting transaction. This is important when a governed
@@ -1616,6 +1685,383 @@ export async function postSalesInvoice(args: {
     });
     return false;
   }
+}
+
+/** Finance-approved vendor bill, on the caller's transaction only.
+ * Strict full PO/GR match for this path; partial/withholding/FX need separate review.
+ * No seed, global DB, implicit migration, async posting or worker. */
+export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{invoiceId:number;companyId:number;actor:string}):Promise<number>{
+  const companyId=requireAccountingCompanyId(args.companyId);
+  const id=args.invoiceId;
+  if(!Number.isInteger(id)||id<=0||!args.actor)throw Error("VI_INVALID_CONTEXT");
+  const fail=(code:string):never=>{throw Error(code);};
+  const cents=(value:unknown):bigint=>{
+    const raw=String(value??"");
+    if(!/^\d{1,12}(?:\.\d{1,2})?$/.test(raw))return fail("VI_INVALID_AMOUNT");
+    const [w,f=""]=raw.split(".");return BigInt(w!)*100n+BigInt(f.padEnd(2,"0"));
+  };
+  const locked=await client.execute(sql`SELECT id,company_id,invoice_number,vendor_invoice_ref,status,invoice_date,po_id,gr_id,supplier_id,supplier_name,currency,total_amount,tax_amount,grand_total,amount_paid,withholding_tax_amount,
+    tax_review_status,withholding_review_status,journal_entry_id,is_locked FROM vendor_invoices WHERE id=${id} AND company_id=${companyId} FOR UPDATE`);
+  const vi=locked.rows[0];
+  if(locked.rows.length!==1||!vi)return fail("VI_NOT_FOUND");
+  if(vi.status!=="draft"||vi.journal_entry_id!=null||vi.is_locked!==false||cents(vi.amount_paid)!==0n)return fail("VI_NOT_DRAFT");
+  if(vi.currency!=="IDR"||cents(vi.withholding_tax_amount)!==0n||vi.tax_review_status!=="not_required"||vi.withholding_review_status!=="not_required")return fail("VI_SPECIAL_REVIEW_REQUIRED");
+  const net=cents(vi.total_amount),tax=cents(vi.tax_amount),gross=cents(vi.grand_total);
+  if(net<=0n||gross!==net+tax||!vi.po_id||!vi.gr_id||!vi.supplier_id)return fail("VI_MATCH_REQUIRED");
+  const po=await client.execute(sql`SELECT id FROM purchase_documents WHERE id=${vi.po_id} AND company_id=${companyId} AND supplier_id=${vi.supplier_id}
+    AND kind='order' AND status IN ('confirmed','done') AND receive_status='received' AND bill_status<>'billed'
+    AND total_amount=${Number(net)/100} AND tax_amount=${Number(tax)/100} AND grand_total=${Number(gross)/100} FOR UPDATE`);
+  const gr=await client.execute(sql`SELECT id,journal_entry_id FROM goods_receipts WHERE id=${vi.gr_id} AND po_id=${vi.po_id} AND company_id=${companyId} AND supplier_id=${vi.supplier_id}
+    AND status='confirmed' AND journal_entry_id IS NOT NULL FOR SHARE`);
+  if(po.rows.length!==1||gr.rows.length!==1)return fail("VI_MATCH_REQUIRED");
+  const gl=await client.execute(sql`SELECT po_line_id,qty_ordered,qty_received,qty_rejected,subtotal FROM goods_receipt_lines WHERE gr_id=${vi.gr_id} FOR SHARE`);
+  if(!gl.rows.length||gl.rows.some(r=>!r.po_line_id||Number(r.qty_ordered)<=0||Number(r.qty_ordered)!==Number(r.qty_received)||Number(r.qty_rejected)!==0)||gl.rows.reduce((a,r)=>a+cents(r.subtotal),0n)!==net)return fail("VI_RECEIPT_AMOUNT_MISMATCH");
+  const invoiceLines=await client.execute(sql`SELECT subtotal,tax_amount FROM vendor_invoice_lines WHERE invoice_id=${id} FOR SHARE`);
+  if(!invoiceLines.rows.length||invoiceLines.rows.reduce((a,r)=>a+cents(r.subtotal),0n)!==net||invoiceLines.rows.reduce((a,r)=>a+cents(r.tax_amount),0n)!==tax)return fail("VI_LINE_AMOUNT_MISMATCH");
+  const date=new Date(String(vi.invoice_date));if(!Number.isFinite(date.valueOf()))return fail("VI_DATE_INVALID");
+  // The legacy capability field is ambiguous unless both IDs and invoice
+  // number agree. A linked portal form requires exactly one submitted proof.
+  const forms=await client.execute(sql`SELECT ref_number,target_name,currency,status,submission_data,submitted_at FROM purchase_mini_forms WHERE form_type='vendor_invoice' AND purchase_doc_id=${id} FOR SHARE`);
+  const submitted=forms.rows.filter(f=>f.status==="submitted");
+  let vendorRef=vi.vendor_invoice_ref==null?null:String(vi.vendor_invoice_ref);
+  if(forms.rows.length){
+    if(submitted.length!==1||submitted[0]?.ref_number!==vi.invoice_number||submitted[0]?.target_name!==vi.supplier_name||submitted[0]?.currency!==vi.currency||!submitted[0]?.submitted_at)return fail("VI_INTAKE_REQUIRED");
+    const data=submitted[0]?.submission_data as Record<string,unknown>|null;
+    if(!data||typeof data.vendorInvoiceRef!=="string"||!data.vendorInvoiceRef.trim()||data.vendorInvoiceRef.length>200||cents(data.invoiceAmount)!==gross||data.invoiceDate!==date.toISOString().slice(0,10)||(vendorRef&&vendorRef!==data.vendorInvoiceRef.trim()))return fail("VI_INTAKE_MISMATCH");
+    vendorRef=data.vendorInvoiceRef.trim();
+  }
+
+  const period=await client.execute(sql`SELECT is_closed FROM financial_periods WHERE company_id=${companyId} AND year=${date.getUTCFullYear()} AND month=${date.getUTCMonth()+1} FOR SHARE`);
+  if(period.rows.length!==1||period.rows[0]?.is_closed!==false)return fail("VI_PERIOD_CLOSED_OR_UNDEFINED");
+  const cfg=await client.execute(sql`SELECT grir_account_id,ap_account_id,ppn_input_account_id,purchase_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE`);
+  if(cfg.rows.length!==1)return fail("VI_SETTINGS_MISSING");
+  const c=cfg.rows[0]!;
+  const grir=Number(c.grir_account_id),ap=Number(c.ap_account_id),vat=Number(c.ppn_input_account_id),journalId=Number(c.purchase_journal_id);
+  const ids=[grir,ap,...(tax>0n?[vat]:[])];
+  if(ids.some(a=>!Number.isInteger(a)||a<=0)||new Set(ids).size!==ids.length||!Number.isInteger(journalId)||journalId<=0)return fail("VI_COA_INVALID");
+  const accounts=await client.execute(sql`SELECT id,type FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${sql.join(ids.map(a=>sql`${a}`),sql`, `)}) FOR SHARE`);
+  const roles=new Map(accounts.rows.map(a=>[Number(a.id),a.type]));
+  if(roles.get(grir)!=="liability"||roles.get(ap)!=="liability"||(tax>0n&&roles.get(vat)!=="asset"))return fail("VI_COA_INVALID");
+  const accrual=await client.execute(sql`SELECT id FROM accounting_entries WHERE id=${gr.rows[0]!.journal_entry_id} AND company_id=${companyId} AND source='grn_receipt' AND source_id=${vi.gr_id} AND status='posted' AND total_debit=${Number(net)/100} AND total_credit=${Number(net)/100} FOR SHARE`);
+  if(accrual.rows.length!==1)return fail("VI_GR_JOURNAL_INVALID");
+  const accrualLines=await client.execute(sql`SELECT account_id,debit,credit FROM accounting_entry_lines WHERE entry_id=${gr.rows[0]!.journal_entry_id} AND company_id=${companyId} FOR SHARE`);
+  if(accrualLines.rows.reduce((a,r)=>a+cents(r.debit),0n)!==net||accrualLines.rows.reduce((a,r)=>a+cents(r.credit),0n)!==net||
+     accrualLines.rows.filter(r=>Number(r.account_id)===grir).reduce((a,r)=>a+cents(r.credit)-cents(r.debit),0n)!==net)return fail("VI_GR_JOURNAL_INVALID");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='purchase' FOR SHARE`);
+  if(j.rows.length!==1)return fail("VI_JOURNAL_INVALID");
+  // A draft with any pre-existing journal needs reconciliation, not promotion.
+  const prior=await client.execute(sql`SELECT id FROM accounting_entries WHERE company_id=${companyId} AND source='purchase_bill' AND (source_id=${id} OR ref=${String(vi.invoice_number)})`);
+  if(prior.rows.length)return fail("VI_JOURNAL_ALREADY_EXISTS");
+  const lines:PostingLine[]=[{accountId:grir,debit:Number(net)/100,credit:0,description:"GR/IR clearing"},{accountId:ap,debit:0,credit:Number(gross)/100,description:"AP vendor invoice"}];
+  if(tax>0n)lines.push({accountId:vat,debit:Number(tax)/100,credit:0,description:"VAT in"});
+  const entry=await _postEntryCore(client,{journalId,date,ref:String(vi.invoice_number),description:"Vendor invoice "+String(vi.invoice_number),source:"purchase_bill",sourceId:id,companyId,sourceModule:"purchase",sourceEventId:"purchase:vendor_invoice:"+id,createdById:args.actor,lines},"PUR","posted",true);
+  const updated=await client.execute(sql`UPDATE vendor_invoices SET status='posted',vendor_invoice_ref=${vendorRef},journal_entry_id=${entry.id},three_way_match_status='matched',match_notes='PO/GR/VI matched',updated_at=NOW()
+    WHERE id=${id} AND company_id=${companyId} AND status='draft' AND journal_entry_id IS NULL RETURNING id`);
+  if(updated.rows.length!==1)return fail("VI_UPDATE_CONFLICT");
+  const billed=await client.execute(sql`UPDATE purchase_documents SET bill_status='billed',updated_at=NOW() WHERE id=${vi.po_id} AND company_id=${companyId} AND bill_status<>'billed' RETURNING id`);
+  if(billed.rows.length!==1)return fail("VI_PO_UPDATE_CONFLICT");
+  return entry.id;
+}
+
+/**
+ * Customer Portal-only canonical invoice posting on the consumer's existing
+ * transaction. This path does not seed accounting settings, execute a migration,
+ * or use global db fallbacks. Missing company-owned settings fail closed.
+ */
+export async function postCustomerPortalSalesInvoiceAtomic(
+  client: AtomicPostingClient,
+  args: {
+    salesDocId: number; docNumber: string; customerName: string;
+    netAmount: number; taxAmount: number; grandTotal: number; invoiceDate: string;
+    taxAccountId: number; revenueAccountId: number; companyId: number;
+  },
+): Promise<number> {
+  const companyId = requireAccountingCompanyId(args.companyId);
+  if (!Number.isInteger(args.salesDocId) || args.salesDocId <= 0 ||
+      !args.docNumber || !/^\d{4}-\d{2}-\d{2}$/.test(args.invoiceDate) ||
+      !Number.isFinite(args.netAmount) || !Number.isFinite(args.taxAmount) ||
+      !Number.isFinite(args.grandTotal) || args.netAmount < 0 || args.taxAmount < 0 ||
+      args.grandTotal <= 0 || round2(args.netAmount) !== args.netAmount ||
+      round2(args.taxAmount) !== args.taxAmount || round2(args.netAmount + args.taxAmount) !== args.grandTotal) {
+    throw new Error("CUSTOMER_PORTAL_INVOICE_AMOUNT_OR_DATE_INVALID");
+  }
+  const settingsResult = await client.execute(sql`
+    SELECT ar_account_id, sales_journal_id FROM accounting_settings
+     WHERE company_id=${companyId} FOR SHARE
+  `);
+  const settings = settingsResult.rows as Array<{ar_account_id:number;sales_journal_id:number}>;
+  if (settings.length !== 1 || !settings[0]?.ar_account_id || !settings[0]?.sales_journal_id) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_ACCOUNTING_SETTINGS");
+  }
+  const { ar_account_id: arAccount, sales_journal_id: journalId } = settings[0];
+  const coaIds = [arAccount,args.revenueAccountId,...(args.taxAmount > 0 ? [args.taxAccountId] : [])];
+  if (coaIds.some(id=>!Number.isInteger(id)||id<=0) || new Set(coaIds).size !== coaIds.length) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_COA");
+  }
+  const accounts = await client.execute(sql`
+    SELECT id, type FROM chart_of_accounts
+     WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE'
+       AND id IN (${sql.join(coaIds.map(id=>sql`${id}`),sql`, `)}) FOR SHARE
+  `);
+  const roles = new Map((accounts.rows as Array<{id:number;type:string}>).map(row=>[Number(row.id),row.type]));
+  if (roles.get(arAccount)!=="asset" || roles.get(args.revenueAccountId)!=="revenue" ||
+      (args.taxAmount>0 && roles.get(args.taxAccountId)!=="liability")) {
+    throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_COA");
+  }
+  const journal = await client.execute(sql`
+    SELECT id FROM accounting_journals
+     WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='sales' FOR SHARE
+  `);
+  if (journal.rows.length !== 1) throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_JOURNAL");
+  const reversal = await client.execute(sql`
+    SELECT id FROM accounting_entries WHERE source='reversal' AND source_id=${args.salesDocId}
+      AND company_id=${companyId} AND journal_id=${journalId}
+  `);
+  if (reversal.rows.length) throw new Error("CUSTOMER_PORTAL_INVOICE_REVERSED_REQUIRES_REVIEW");
+  const lines: PostingLine[] = [
+    {accountId:arAccount,debit:args.grandTotal,credit:0,description:`Piutang ${args.docNumber}`},
+    {accountId:args.revenueAccountId,debit:0,credit:args.netAmount,description:`Pendapatan ${args.docNumber}`},
+  ];
+  if (args.taxAmount>0) lines.push({accountId:args.taxAccountId,debit:0,credit:args.taxAmount,description:`PPN Keluaran ${args.docNumber}`});
+  const date = new Date(`${args.invoiceDate}T00:00:00Z`);
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0,10)!==args.invoiceDate) {
+    throw new Error("CUSTOMER_PORTAL_INVOICE_DATE_INVALID");
+  }
+  const entry = await _postEntryCore(client,{
+    source:"sales_invoice",sourceId:args.salesDocId,companyId,journalId,date,
+    sourceModule:"customer_portal",sourceEventId:`customer_portal:invoice:${args.salesDocId}`,
+    ref:args.docNumber,description:`Faktur penjualan ${args.docNumber}`,lines,
+  },"SAL","posted",true);
+  return entry.id;
+}
+
+/**
+ * Strict Customer Portal journal for a single payment settled against an
+ * independently imported and approved bank mutation. The settlement owner
+ * checks the evidence before invoking this posting function in the same tx.
+ */
+export async function postCustomerPortalSettlementAtomic(
+  client: AtomicPostingClient,
+  args: {
+    paymentId:number; mutationId:number; companyId:number; bankAccountId:number;
+    bankCoaId:number; feeCoaId:number; gross:number; net:number; fee:number;
+    providerCode:string; settlementDate:string; actor:string;
+  },
+): Promise<number> {
+  const companyId=requireAccountingCompanyId(args.companyId);
+  const amounts=[args.gross,args.net,args.fee];
+  if (![args.paymentId,args.mutationId,args.bankAccountId].every(id=>Number.isSafeInteger(id)&&id>0) ||
+      !args.actor.trim() || !args.providerCode.trim() ||
+      amounts.some(v=>!Number.isFinite(v)||v<0||round2(v)!==v) ||
+      args.gross<=0 || args.net<=0 || round2(args.net+args.fee)!==args.gross) {
+    throw new Error("CUSTOMER_PORTAL_SETTLEMENT_JOURNAL_AMOUNT_INVALID");
+  }
+  const date=new Date(`${args.settlementDate}T00:00:00Z`);
+  if (!Number.isFinite(date.valueOf()) || date.toISOString().slice(0,10)!==args.settlementDate) throw new Error("CUSTOMER_PORTAL_SETTLEMENT_DATE_INVALID");
+  const s=await client.execute(sql`
+    SELECT ar_account_id,bank_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE
+  `);
+  const settings=s.rows as Array<{ar_account_id:number;bank_journal_id:number}>;
+  if(settings.length!==1||!settings[0]?.ar_account_id||!settings[0]?.bank_journal_id) throw new Error("BLOCKED_CONFIG_SETTLEMENT_SETTINGS");
+  const {ar_account_id:ar,bank_journal_id:journalId}=settings[0];
+  const ids=[ar,args.bankCoaId,...(args.fee>0?[args.feeCoaId]:[])];
+  if(ids.some(x=>!Number.isInteger(x)||x<=0)||new Set(ids).size!==ids.length) throw new Error("BLOCKED_CONFIG_SETTLEMENT_COA");
+  const coa=await client.execute(sql`
+    SELECT id,type FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header
+     AND status='ACTIVE' AND id IN (${sql.join(ids.map(x=>sql`${x}`),sql`, `)}) FOR SHARE
+  `);
+  const roles=new Map((coa.rows as Array<{id:number;type:string}>).map(x=>[Number(x.id),x.type]));
+  if(roles.get(ar)!=="asset"||roles.get(args.bankCoaId)!=="asset"||(args.fee>0&&roles.get(args.feeCoaId)!=="expense")) throw new Error("BLOCKED_CONFIG_SETTLEMENT_COA");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='bank' FOR SHARE`);
+  if(j.rows.length!==1) throw new Error("BLOCKED_CONFIG_SETTLEMENT_JOURNAL");
+  const ref=`CP-PAY-${args.paymentId}`;
+  const lines:PostingLine[]=[{accountId:args.bankCoaId,debit:args.net,credit:0,description:`Bank settlement ${ref}`}];
+  if(args.fee>0)lines.push({accountId:args.feeCoaId,debit:args.fee,credit:0,description:`Biaya provider ${ref}`});
+  lines.push({accountId:ar,debit:0,credit:args.gross,description:`Pelunasan piutang ${ref}`});
+  const e=await _postEntryCore(client,{source:"sales_payment",sourceId:args.paymentId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:payment:${args.paymentId}:bank_mutation:${args.mutationId}`,
+    companyId,journalId,date,ref,description:`Customer Portal settlement ${ref}`,
+    paymentMethod:args.providerCode==="portal_manual"?"transfer":"qris",paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,lines},"BNK","posted",true);
+  return e.id;
+}
+
+/** Refund of a previously settled receipt: reopen AR, credit actual bank debit.
+ * Keep invoice revenue/tax and original receipt/fee immutable. Only the
+ * owner transaction may invoke this canonical bank-mutation source. */
+export async function postCustomerPortalRefundAtomic(client:AtomicPostingClient,args:{
+  companyId:number;paymentId:number;mutationId:number;bankAccountId:number;bankCoaId:number;
+  amount:number;bankDate:string;actor:string;refundReference:string;providerCode:string;
+}):Promise<number>{
+  const companyId=requireAccountingCompanyId(args.companyId);
+  if(companyId!==1||![args.paymentId,args.mutationId,args.bankAccountId,args.bankCoaId].every(x=>Number.isSafeInteger(x)&&x>0)||
+     !args.actor.trim()||!args.refundReference.trim()||!Number.isFinite(args.amount)||args.amount<=0||round2(args.amount)!==args.amount)throw Error("CUSTOMER_PORTAL_REFUND_INVALID");
+  const date=new Date(`${args.bankDate}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.bankDate)throw Error("CUSTOMER_PORTAL_REFUND_DATE_INVALID");
+  const s=await client.execute(sql`SELECT ar_account_id,bank_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE`);
+  const st=s.rows[0] as {ar_account_id:number;bank_journal_id:number}|undefined;
+  if(s.rows.length!==1||!st?.ar_account_id||!st.bank_journal_id||st.ar_account_id===args.bankCoaId)throw Error("BLOCKED_CONFIG_REFUND_SETTINGS");
+  const coa=await client.execute(sql`SELECT id FROM chart_of_accounts WHERE company_id=${companyId} AND type='asset'
+     AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${st.ar_account_id},${args.bankCoaId}) FOR SHARE`);
+  if(coa.rows.length!==2)throw Error("BLOCKED_CONFIG_REFUND_COA");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${st.bank_journal_id} AND company_id=${companyId} AND is_active AND type='bank' FOR SHARE`);
+  if(j.rows.length!==1)throw Error("BLOCKED_CONFIG_REFUND_JOURNAL");
+  // Existing bank_reconciliation source + mutation identity prevents generic
+  // posting of another journal for the same outgoing bank debit.
+  const e=await _postEntryCore(client,{source:"bank_reconciliation",sourceId:args.mutationId,
+    sourceModule:"customer_portal",sourceEventId:`customer_portal:refund:${args.paymentId}:bank_mutation:${args.mutationId}`,
+    companyId,journalId:st.bank_journal_id,date,ref:`CP-REFUND-${args.paymentId}-${args.mutationId}`,description:`Refund receipt ${args.refundReference}`,
+    paymentProvider:args.providerCode,bankAccountId:args.bankAccountId,createdById:args.actor,
+    lines:[{accountId:st.ar_account_id,debit:args.amount,credit:0,description:"Customer Portal refund: reopen AR"},
+      {accountId:args.bankCoaId,debit:0,credit:args.amount,description:"Actual outgoing refund"}]},"BNK","posted",true);
+  return e.id;
+}
+
+/** One immutable credit note per original canonical invoice. The note
+ * reverses only the approved outstanding portion, using the original posted
+ * revenue and PPN line proportions; no invented COA or tax rate. */
+export async function postCustomerPortalCreditNoteAtomic(client:AtomicPostingClient,args:{
+  companyId:number;invoiceId:number;docNumber:string;reference:string;amount:number;date:string;actor:string;reason:string;
+}):Promise<{journalEntryId:number;net:number;tax:number}>{
+  if(args.companyId!==1||!Number.isSafeInteger(args.invoiceId)||args.invoiceId<=0||!args.actor.trim()||!args.reference.trim()||!args.reason.trim()||
+    !Number.isFinite(args.amount)||args.amount<=0||round2(args.amount)!==args.amount)throw Error("CP019D_CREDIT_NOTE_INVALID");
+  const date=new Date(`${args.date}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.date)throw Error("CP019D_CREDIT_NOTE_DATE_INVALID");
+  const orig=await client.execute(sql`SELECT id,journal_id,ref,date::text,status,total_debit,total_credit,source_module,source_event_id
+    FROM accounting_entries WHERE company_id=1 AND source='sales_invoice' AND source_id=${args.invoiceId} FOR UPDATE`);
+  const e=orig.rows[0] as any;
+  if(orig.rows.length!==1||e.status!=="posted"||e.source_module!=="customer_portal"||
+    e.source_event_id!==`customer_portal:invoice:${args.invoiceId}`||e.ref!==args.docNumber||e.date>args.date||
+    Number(e.total_credit)!==Number(e.total_debit)||Number(e.total_credit)<args.amount)throw Error("CP019D_CREDIT_NOTE_ORIGINAL_CONFLICT");
+  const reversed=await client.execute(sql`SELECT id FROM accounting_entries WHERE company_id=1 AND source='reversal' AND source_id=${args.invoiceId}`);
+  if(reversed.rows.length)throw Error("CP019D_CREDIT_NOTE_INVOICE_REVERSED");
+  const settings=await client.execute(sql`SELECT ar_account_id,sales_journal_id FROM accounting_settings WHERE company_id=1 FOR SHARE`);
+  const st=settings.rows[0] as any;
+  if(settings.rows.length!==1||!st?.ar_account_id||st.sales_journal_id!==e.journal_id)throw Error("BLOCKED_CONFIG_CREDIT_NOTE_SETTINGS");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${e.journal_id} AND company_id=1 AND is_active AND type='sales' FOR SHARE`);
+  if(j.rows.length!==1)throw Error("BLOCKED_CONFIG_CREDIT_NOTE_JOURNAL");
+  const ls=await client.execute(sql`SELECT l.account_id,l.debit,l.credit,c.type FROM accounting_entry_lines l
+    JOIN chart_of_accounts c ON c.id=l.account_id AND c.company_id=1 AND c.is_active AND c.is_postable AND NOT c.is_header AND c.status='ACTIVE'
+    WHERE l.entry_id=${e.id} FOR SHARE OF c`);
+  const count=await client.execute(sql`SELECT count(*)::int AS n FROM accounting_entry_lines WHERE entry_id=${e.id}`);
+  const rows=ls.rows as Array<{account_id:number;debit:string;credit:string;type:string}>;
+  const ars=rows.filter(x=>x.account_id===st.ar_account_id&&x.type==="asset"&&Number(x.debit)===Number(e.total_debit)&&Number(x.credit)===0);
+  const rev=rows.filter(x=>x.type==="revenue"&&Number(x.debit)===0&&Number(x.credit)>0);
+  const tax=rows.filter(x=>x.type==="liability"&&Number(x.debit)===0&&Number(x.credit)>0);
+  if(count.rows[0]?.n!==rows.length||ars.length!==1||rev.length!==1||tax.length>1||rows.length!==2+tax.length||
+    round2(Number(rev[0].credit)+Number(tax[0]?.credit??0))!==Number(e.total_credit))throw Error("CP019D_CREDIT_NOTE_ORIGINAL_LINES_CONFLICT");
+  const total=BigInt(Math.round(Number(e.total_credit)*100)),credit=BigInt(Math.round(args.amount*100));
+  const taxCents=BigInt(Math.round(Number(tax[0]?.credit??0)*100));
+  const noteTax=(taxCents*credit+total/2n)/total, noteNet=credit-noteTax;
+  const net=Number(noteNet)/100,taxAmount=Number(noteTax)/100;
+  if(net>Number(rev[0].credit)||taxAmount>Number(tax[0]?.credit??0)||net<0||taxAmount<0)throw Error("CP019D_CREDIT_NOTE_ALLOCATION_INVALID");
+  const lines:PostingLine[]=[{accountId:st.ar_account_id,debit:0,credit:args.amount,description:"Credit note: reduce AR"}];
+  if(net>0)lines.push({accountId:rev[0].account_id,debit:net,credit:0,description:"Credit note: reverse original revenue proportion"});
+  if(taxAmount>0)lines.push({accountId:tax[0].account_id,debit:taxAmount,credit:0,description:"Credit note: reverse original tax proportion"});
+  // Source sales_return + original invoice id; reject conflicting existing
+  // journals rather than allocating another journal or mutating original data.
+  const posted=await _postEntryCore(client,{source:"sales_return",sourceId:args.invoiceId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:credit_note:${args.invoiceId}:${args.reference}`,companyId:1,journalId:e.journal_id,
+    date,ref:`CP-CN-${args.invoiceId}`,description:`Credit note ${args.reference}: ${args.reason}`,createdById:args.actor,lines},"SAL","posted",true);
+  return {journalEntryId:posted.id,net,tax:taxAmount};
+}
+
+/**
+ * Reverse only an unpaid Customer Portal invoice. A receipt or pending payment
+ * requires its own approved refund/reconciliation, not a sales reversal.
+ * Caller owns the cancellation transaction and the authenticated actor.
+ */
+export async function postCustomerPortalInvoiceReversalAtomic(
+  client: AtomicPostingClient,
+  args:{salesDocId:number;companyId:number;docNumber:string;reversalDate:string;actor:string;reason:string},
+):Promise<number> {
+  const companyId=requireAccountingCompanyId(args.companyId);
+  if(!args.actor.trim()||!args.reason.trim()||!Number.isSafeInteger(args.salesDocId)||args.salesDocId<=0) throw new Error("CUSTOMER_PORTAL_REVERSAL_APPROVAL_REQUIRED");
+  const date=new Date(`${args.reversalDate}T00:00:00Z`);
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_DATE_INVALID");
+  const docs=await client.execute(sql`SELECT id,company_id,doc_number,amount_paid,status FROM sales_documents WHERE id=${args.salesDocId} FOR UPDATE`);
+  const doc=docs.rows[0] as {company_id:number;doc_number:string;amount_paid:string;status:string}|undefined;
+  if(docs.rows.length!==1||doc?.company_id!==companyId||doc.doc_number!==args.docNumber)throw Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
+  const creditLedger=await client.execute(sql`SELECT to_regclass('customer_portal_credit_notes') IS NOT NULL AS installed`);
+  if(creditLedger.rows[0]?.installed===true){
+    const notes=await client.execute(sql`SELECT sales_document_id FROM customer_portal_credit_notes WHERE sales_document_id=${args.salesDocId}`);
+    if(notes.rows.length)throw Error("CP019D_CREDIT_NOTE_REQUIRES_REVIEW");
+  }
+  if(doc.status!=="cancelled"||doc.amount_paid==null||Number(doc.amount_paid)!==0)throw Error("CUSTOMER_PORTAL_REVERSAL_INVOICE_NOT_UNPAID_CANCELLED");
+  const active=await client.execute(sql`SELECT id FROM payments WHERE ref_kind='sales' AND ref_id=${args.salesDocId} AND status IN ('pending','paid') FOR UPDATE`);
+  if(active.rows.length)throw new Error("CUSTOMER_PORTAL_REVERSAL_PAYMENT_REQUIRES_REVIEW");
+  const orig=await client.execute(sql`SELECT id,journal_id,ref,date::text,status,total_debit,total_credit,source_module,source_event_id
+    FROM accounting_entries WHERE company_id=${companyId} AND source='sales_invoice' AND source_id=${args.salesDocId} FOR UPDATE`);
+  const entry=orig.rows[0] as {id:number;journal_id:number;ref:string;date:string;status:string;total_debit:string;total_credit:string;source_module:string;source_event_id:string}|undefined;
+  if(orig.rows.length!==1||!entry||entry.status!=="posted"||entry.ref!==args.docNumber||entry.source_module!=="customer_portal"||entry.source_event_id!==`customer_portal:invoice:${args.salesDocId}`||entry.date>args.reversalDate) throw new Error("CUSTOMER_PORTAL_REVERSAL_ORIGINAL_CONFLICT");
+  const journal=await client.execute(sql`SELECT id FROM accounting_journals WHERE company_id=${companyId} AND id=${entry.journal_id} AND type='sales' AND is_active FOR SHARE`);
+  if(journal.rows.length!==1)throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_REVERSAL_JOURNAL");
+  const entries=await client.select({accountId:accountingEntryLinesTable.accountId,debit:accountingEntryLinesTable.debit,credit:accountingEntryLinesTable.credit}).from(accountingEntryLinesTable).where(eq(accountingEntryLinesTable.entryId,entry.id));
+  const lines=entries.map(l=>({accountId:l.accountId,debit:Number(l.credit),credit:Number(l.debit),description:`Reversal ${args.docNumber}`}));
+  const totalDebit=round2(lines.reduce((sum,l)=>sum+l.debit,0)), totalCredit=round2(lines.reduce((sum,l)=>sum+l.credit,0));
+  if(!lines.length||lines.some(l=>!Number.isFinite(l.debit)||!Number.isFinite(l.credit)||l.debit<0||l.credit<0||round2(l.debit)!==l.debit||round2(l.credit)!==l.credit)||totalDebit<=0||totalDebit!==totalCredit||totalDebit!==Number(entry.total_credit)||totalCredit!==Number(entry.total_debit)) throw new Error("CUSTOMER_PORTAL_REVERSAL_LINES_CONFLICT");
+  const ids=[...new Set(lines.map(l=>l.accountId))];
+  const accounts=await client.execute(sql`SELECT id FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${sql.join(ids.map(id=>sql`${id}`),sql`, `)}) FOR SHARE`);
+  if(accounts.rows.length!==ids.length)throw new Error("BLOCKED_CONFIG_CUSTOMER_PORTAL_REVERSAL_COA");
+  const result=await _postEntryCore(client,{source:"reversal",sourceId:args.salesDocId,sourceModule:"customer_portal",
+    sourceEventId:`customer_portal:invoice:${args.salesDocId}:reversal:${entry.id}`,companyId,journalId:entry.journal_id,date,
+    ref:args.docNumber,description:`Pembatalan invoice ${args.docNumber}: ${args.reason}`,createdById:args.actor,lines},"SAL","posted",true);
+  return result.id;
+}
+
+/** CP-020 correction: one append-only reclassification of the actual
+ * provider fee of a reconciled CP receipt. Never change AR, bank, tax,
+ * revenue or the original journal. Other corrections require review. */
+export async function postCustomerPortalFeeCorrectionAtomic(client:AtomicPostingClient,args:{
+  companyId:number;entryId:number;targetAccountId:number;date:string;actor:string;reason:string;
+}):Promise<{journalEntryId:number;replayed:boolean}>{
+  if(args.companyId!==1||![args.entryId,args.targetAccountId].every(x=>Number.isSafeInteger(x)&&x>0)||
+      !args.actor.trim()||!args.reason.trim()||args.reason.length>300||!/^\d{4}-\d{2}-\d{2}$/.test(args.date))throw Error("CP020_CORRECTION_INVALID");
+  const date=new Date(args.date+"T00:00:00Z");
+  if(!Number.isFinite(date.valueOf())||date.toISOString().slice(0,10)!==args.date)throw Error("CP020_CORRECTION_DATE");
+  const original=await client.execute(sql`SELECT e.id,e.date::text,e.journal_id,e.source_id,e.source_event_id,e.total_debit,e.total_credit,
+    b.gross_amount,b.net_amount,b.mdr_amount,b.fixed_fee_amount,b.fee_tax_amount,b.canonical_bank_mutation_id
+    FROM accounting_entries e JOIN customer_portal_settlement_batches b ON b.settlement_journal_id=e.id AND b.company_id=1 AND b.status='reconciled'
+    JOIN customer_portal_settlement_items i ON i.settlement_id=b.id AND i.payment_id=e.source_id AND i.status='active'
+    WHERE e.id=${args.entryId} AND e.company_id=1 AND e.source='sales_payment' AND e.source_module='customer_portal' AND e.status='posted'
+    FOR UPDATE OF e,b,i`);
+  const o=original.rows[0] as any;
+  if(original.rows.length!==1||o.date>args.date||o.source_event_id!==`customer_portal:payment:${o.source_id}:bank_mutation:${o.canonical_bank_mutation_id}`)throw Error("CP020_CORRECTION_ORIGINAL_INVALID");
+  const gross=Number(o.gross_amount),net=Number(o.net_amount),fee=round2(gross-net);
+  if(!Number.isFinite(fee)||fee<=0||fee!==round2(Number(o.mdr_amount)+Number(o.fixed_fee_amount)+Number(o.fee_tax_amount))||
+    Number(o.total_debit)!==gross||Number(o.total_credit)!==gross)throw Error("CP020_CORRECTION_FEE_INVALID");
+  const settings=await client.execute(sql`SELECT ar_account_id,bank_journal_id FROM accounting_settings WHERE company_id=1 FOR SHARE`);
+  const s=settings.rows[0] as any;
+  if(settings.rows.length!==1||s.bank_journal_id!==o.journal_id||!s.ar_account_id)throw Error("CP020_CORRECTION_SETTINGS");
+  const ls=await client.execute(sql`SELECT l.account_id,l.debit,l.credit,c.type FROM accounting_entry_lines l
+    JOIN chart_of_accounts c ON c.id=l.account_id AND c.company_id=1 AND c.is_active AND c.is_postable AND NOT c.is_header AND c.status='ACTIVE'
+    WHERE l.entry_id=${args.entryId} FOR SHARE OF c`);
+  const cnt=await client.execute(sql`SELECT count(*)::int n FROM accounting_entry_lines WHERE entry_id=${args.entryId}`);
+  const lines=ls.rows as Array<{account_id:number;debit:string;credit:string;type:string}>;
+  const expense=lines.find(x=>x.type==="expense"&&Number(x.debit)===fee&&Number(x.credit)===0);
+  const bank=lines.find(x=>x.type==="asset"&&x.account_id!==s.ar_account_id&&Number(x.debit)===net&&Number(x.credit)===0);
+  const ar=lines.find(x=>x.type==="asset"&&x.account_id===s.ar_account_id&&Number(x.credit)===gross&&Number(x.debit)===0);
+  if(cnt.rows[0]?.n!==3||lines.length!==3||!expense||!bank||!ar||args.targetAccountId===expense.account_id)throw Error("CP020_CORRECTION_LINES_INVALID");
+  const target=await client.execute(sql`SELECT id FROM chart_of_accounts WHERE company_id=1 AND id=${args.targetAccountId}
+    AND type='expense' AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' FOR SHARE`);
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE company_id=1 AND id=${o.journal_id} AND type='bank' AND is_active FOR SHARE`);
+  if(target.rows.length!==1||j.rows.length!==1)throw Error("CP020_CORRECTION_TARGET_INVALID");
+  const event=`customer_portal:fee_correction:${args.entryId}`,ref=`CP-FEE-CORR-${args.entryId}`,description=`Fee reclassification: ${args.reason.trim()}`;
+  const prior=await client.execute(sql`SELECT id,status,date::text,ref,description,created_by_id,total_debit,total_credit,journal_id
+    FROM accounting_entries WHERE company_id=1 AND source='manual' AND source_module='customer_portal' AND source_event_id=${event} FOR UPDATE`);
+  if(prior.rows.length){
+    const p=prior.rows[0] as any;
+    const l=await client.execute(sql`SELECT account_id,debit,credit FROM accounting_entry_lines WHERE entry_id=${p.id}`);
+    if(prior.rows.length!==1||p.status!=="posted"||p.date!==args.date||p.ref!==ref||p.description!==description||
+      p.created_by_id!==args.actor||p.journal_id!==o.journal_id||Number(p.total_debit)!==fee||Number(p.total_credit)!==fee||
+      l.rows.length!==2||!l.rows.some(x=>x.account_id===args.targetAccountId&&Number(x.debit)===fee&&Number(x.credit)===0)||
+      !l.rows.some(x=>x.account_id===expense.account_id&&Number(x.debit)===0&&Number(x.credit)===fee))throw Error("CP020_CORRECTION_REPLAY_CONFLICT");
+    return {journalEntryId:p.id,replayed:true};
+  }
+  const posted=await _postEntryCore(client,{source:"manual",sourceModule:"customer_portal",sourceEventId:event,companyId:1,
+    journalId:o.journal_id,date,ref,description,createdById:args.actor,
+    lines:[{accountId:args.targetAccountId,debit:fee,credit:0,description:"Correct provider fee expense"},
+      {accountId:expense.account_id,debit:0,credit:fee,description:"Reverse original fee classification"}]},"BNK","posted",true);
+  return {journalEntryId:posted.id,replayed:false};
 }
 
 // ── Logistic serviceType → COA base code mapping ────────────────────────────
@@ -3324,8 +3770,23 @@ export async function postSalesInvoiceReversal(
     docNumber: string;
     customerName: string;
     companyId?: number | null;
+    actorId?: string | null;
+    reason?: string | null;
   },
 ): Promise<void> {
+  // CP-tagged invoice must never use the permissive legacy reversal.
+  const cp = await client.execute(sql`SELECT company_id FROM accounting_entries
+    WHERE source='sales_invoice' AND source_id=${args.salesDocId}
+      AND source_module='customer_portal' FOR UPDATE`);
+  if (cp.rows.length) {
+    if (cp.rows.length!==1 || Number(cp.rows[0].company_id)!==args.companyId ||
+        !args.actorId || !args.reason) throw new Error("CUSTOMER_PORTAL_REVERSAL_APPROVAL_REQUIRED");
+    await postCustomerPortalInvoiceReversalAtomic(client,{
+      companyId:args.companyId!,salesDocId:args.salesDocId,docNumber:args.docNumber,
+      reversalDate:new Date().toISOString().slice(0,10),actor:args.actorId,reason:args.reason,
+    });
+    return;
+  }
   // Error harus propagate ke caller — tidak ada try/catch di sini.
   // Caller (sales.ts) sudah membungkus dalam db.transaction().
   const settings = await ensureAccountingSettings(args.companyId ?? undefined);

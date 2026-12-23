@@ -1,4 +1,5 @@
 import { useState } from "react";
+import CustomerPortalFinanceOwner from "./customer-portal-finance-owner";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { QueryState } from "@/components/ui/query-state";
 import { AppShell } from "@/components/layout/AppShell";
@@ -540,6 +541,7 @@ export default function GovernancePage() {
         </div>
 
         <KPICards companyId={activeCompanyId} />
+        {activeCompanyId===1 && <CustomerPortalFinanceOwner key={activeCompanyId} companyId={activeCompanyId}/>}
 
         <Tabs defaultValue="approvals">
           <TabsList className="mb-4">

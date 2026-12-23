@@ -1,0 +1,3 @@
+# CP-021 candidate release gate (synthetic only)
+
+Paired Portal commit: `4436cdb330723703c52f6d5212be7e0cc0fec417`. The paired CI checks the actual commit, exercises its isolated issuance and manual event writers against the actual Owner/consumer/GL/report paths, and fails on mismatch or incomplete accounting. Portal CI independently runs its full handler and HTTP acceptance fixture. No deployment/merge, live schema, provider, worker, or OTP change. The database schema is a disposable fixture; production RLS/grants, real bank evidence, deployed UI and live schema compatibility remain separately blocked. The draft DDL is deny-by-default and must not be applied before service-role policy review.

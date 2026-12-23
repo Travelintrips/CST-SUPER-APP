@@ -1,0 +1,42 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import {readFile} from "node:fs/promises";
+const {Client}=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json")("pg");
+const opts={host:"127.0.0.1",port:55433,user:"cp019b_fixture",password:"cp019b-fixture-only",ssl:false};
+const read=async name=>readFile(new URL(name,import.meta.url),"utf8");
+const flatten=r=>(Array.isArray(r)?r:[r]).flatMap(x=>(x.rows??[]).map(y=>Object.values(y)[0]));
+test("CP036 typed invoice and bank evidence rejects false AR candidates",async()=>{
+ const admin=new Client({...opts,database:"cp019b_fixture"});await admin.connect();
+ let db,created=false;
+ try{
+  assert.equal((await admin.query("select current_database() db")).rows[0].db,"cp019b_fixture");
+  await admin.query("create database cp036_fixture");created=true;
+  db=new Client({...opts,database:"cp036_fixture"});await db.connect();
+  await db.query(await read("./cp035-evidence-fixture.sql"));
+  await db.query(await read("./cp036-evidence-fixture.sql"));
+  const audit=await read("./cp036-historical-evidence-review.sql");
+  const check=async()=>flatten(await db.query(audit));
+  const expect=async s=>assert.ok((await check()).includes(s),s);
+  await expect("CP036_INVOICE|TENANT_AUDIT_COLLISION_REJECT|1");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|1");
+  await expect("CP036_AR_RECONSTRUCTION_AUTHORIZED|false");
+  await db.query("update cp036_bank_evidence set credit_amount=97");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("update cp036_bank_evidence set credit_amount=98,direction='OUT'");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("update cp036_bank_evidence set direction='IN',company_id=2");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("update cp036_bank_evidence set company_id=1,accounting_posted=false");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("update cp036_bank_evidence set accounting_posted=true; insert into customer_portal_settlement_batches values(2,1,'posted',100,2,1)");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("delete from customer_portal_settlement_batches where id=2; insert into customer_payment_finance_events values(2,1,'customer_portal','payment_confirmed',1,101,99,'IDR')");
+  await expect("CP036_PAYMENT|EVENT_EXACT|0");
+  await expect("CP036_PAYMENT|FULL_CHAIN_REVIEW_CANDIDATE|0");
+  await db.query("delete from customer_payment_finance_events where id=2; insert into cp036_bank_evidence select * from cp036_bank_evidence where id=1");
+  await assert.rejects(db.query(audit),/CP036_DUPLICATE_OR_NULL_ID/);await db.query("rollback");
+  assert.equal((await db.query("select count(*)::int n from ar_subledger")).rows[0].n,0);
+  console.log("CP036_BANK_GL_PROVENANCE_AND_AR_FAIL_CLOSED_PASS");
+ }finally{if(db)await db.end();if(created)await admin.query("drop database cp036_fixture");await admin.end();}
+});

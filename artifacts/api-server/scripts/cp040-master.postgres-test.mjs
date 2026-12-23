@@ -1,0 +1,67 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createRequire} from "node:module";
+import {readFile} from "node:fs/promises";
+const {Client}=createRequire(process.env.CP019B_PG_PACKAGE+"/package.json")("pg");
+const opts={host:"127.0.0.1",port:55433,user:"cp019b_fixture",password:"cp019b-fixture-only",ssl:false};
+const read=name=>readFile(new URL(name,import.meta.url),"utf8");
+test("CP040 master identity is a current candidate, never historical AR admission",async()=>{
+ const admin=new Client({...opts,database:"cp019b_fixture"});await admin.connect();
+ let db,created=false;
+ try{
+  const ddl=await read("cp040-master-review.sql");
+  await assert.rejects(admin.query(ddl),/CP040_DISPOSABLE_DATABASE_REQUIRED/);await admin.query("rollback");
+  await admin.query("create database cp038_fixture");created=true;
+  db=new Client({...opts,database:"cp038_fixture"});await db.connect();
+  await db.query(await read("cp035-evidence-fixture.sql"));
+  await db.query((await read("cp036-evidence-fixture.sql")).split("INSERT INTO")[0]);
+  await db.query(await read("cp037-evidence-fixture.sql"));
+  await db.query("insert into cp036_company_evidence values(1,true),(2,true); insert into cp036_invoice_evidence values(101,true,true,false,false,false),(102,false,false,false,false,false),(103,false,false,false,false,false); insert into sales_documents values(104,null,'order','confirmed','to_invoice',null,null,10,0)");
+  await db.query(await read("cp038-quarantine-rehearsal.sql"));
+  await db.query(await read("cp039-correction-preview.sql"));
+  await db.query(await read("cp040-master-fixture.sql"));
+  await db.query("insert into cp040_master_evidence select * from cp040_master_evidence where document_id=102");
+  await assert.rejects(db.query(ddl),/CP040_SCOPE_COVERAGE_REJECTED/);await db.query("rollback");
+  await db.query("delete from cp040_master_evidence where ctid in (select ctid from cp040_master_evidence where document_id=102 limit 1)");
+  await db.query(ddl);
+  const decision=async id=>(await db.query("select decision from cp040_review.master_review where id=$1",[id])).rows[0].decision;
+  const zero=async()=>assert.equal((await db.query("select count(*)::int n from cp040_review.master_review where historical_ownership_verified or ar_admission_authorized")).rows[0].n,0);
+  assert.equal(await decision(102),"MASTER_COMPANY_UNASSIGNED_HOLD");
+  assert.equal(await decision(103),"CURRENT_OWNER_MATCH_CHRONOLOGY_HOLD");
+  assert.equal(await decision(104),"CUSTOMER_REF_ABSENT_HOLD");
+  await db.query(await read("cp040-origin-fixture.sql"));await db.query(await read("cp040-origin-review.sql"));
+  const origin=async id=>(await db.query("select decision from cp040_review.origin_review where id=$1",[id])).rows[0].decision;
+  assert.equal(await origin(102),"DEMO_ORIGIN_CORROBORATED_REVIEW_ONLY");
+  assert.equal(await origin(103),"OWNER_QA_ORIGIN_DOCUMENTED_LIFECYCLE_HOLD");
+  assert.equal(await origin(104),"UNKNOWN_ORIGIN_HOLD");
+  await db.query("update cp040_origin_evidence set current_lines_exact=false where document_id=102");assert.equal(await origin(102),"UNKNOWN_ORIGIN_HOLD");
+  await db.query("update cp040_origin_evidence set current_lines_exact=true where document_id=102");
+  assert.equal((await db.query("select count(*)::int n from cp040_review.origin_review where ar_admission_authorized or journal_reversal_authorized")).rows[0].n,0);
+  await zero();
+  await db.query("update cp040_master_evidence set master_company_id=2 where document_id=103");
+  assert.equal(await decision(103),"MASTER_COMPANY_CONFLICT_HOLD");
+  await db.query("update cp040_master_evidence set master_company_id=1,master_created_before_document=true,master_not_updated_after_document=true where document_id=103");
+  assert.equal(await decision(103),"CURRENT_OWNER_MATCH_HISTORICAL_PROOF_HOLD");await zero();
+  await db.query("update cp040_master_evidence set current_number_present=true where document_id=103");
+  assert.equal(await decision(103),"SOURCE_SNAPSHOT_MISMATCH_HOLD");
+  await db.query("update cp040_master_evidence set current_number_present=false,read_only=false where document_id=103");
+  assert.equal(await decision(103),"SOURCE_SNAPSHOT_MISMATCH_HOLD");
+  await db.query("update cp040_master_evidence set read_only=true,customer_ref_present=true,master_found=true,master_company_id=1,master_company_registered=true,master_company_active=true,name_exact_match=true where document_id=104");
+  assert.equal(await decision(104),"CURRENT_MASTER_CANDIDATE_ONLY_HOLD");await zero();
+  await db.query("insert into cp040_master_evidence select * from cp040_master_evidence where document_id=102");
+  assert.equal(await decision(103),"SOURCE_SCOPE_DRIFT_HOLD");await zero();
+  assert.equal((await db.query("select count(*)::int n from cp040_review.master_review")).rows[0].n,3);
+  assert.equal((await db.query("select count(*)::int n from ar_subledger")).rows[0].n,0);
+  console.log("CP040_MASTER_SNAPSHOT_SCOPE_CONFLICT_CHRONOLOGY_NO_AR_ADMISSION_PASS");
+ }finally{if(db)await db.end();if(created)await admin.query("drop database cp038_fixture");await admin.end();}
+});
+
+test("CP040 legacy demo write entrypoints are unconditionally disabled",async()=>{
+ const index=await read("../src/index.ts");const seed=await read("../src/lib/seedDemoData.ts");
+ assert.doesNotMatch(index,/await seedDemo(Data|Drivers)\(/);
+ assert.match(seed,/export async function seedDemoData\(\): Promise<void> \{\s*if \(legacyDemoSeedDisabled\(\)\) throw new Error\("CP040_LEGACY_DEMO_SEED_DISABLED"\)/);
+ assert.match(seed,/export async function seedDemoDrivers\(\) \{\s*if \(legacyDemoSeedDisabled\(\)\) throw new Error\("CP040_LEGACY_DEMO_SEED_DISABLED"\)/);
+ assert.match(seed,/function legacyDemoSeedDisabled\(\): boolean \{ return true; \}/);
+ assert.match(index,/await seedAirFreightRates\(\)/);
+ console.log("CP040_LEGACY_DEMO_STARTUP_DISABLED_PASS");
+});

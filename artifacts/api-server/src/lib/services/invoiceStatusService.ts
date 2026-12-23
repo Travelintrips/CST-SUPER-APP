@@ -22,7 +22,7 @@
 
 import { db } from "@workspace/db";
 import { salesDocumentsTable, purchaseDocumentsTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { logger } from "../logger.js";
 import { writeAuditLog } from "../auditLog.js";
 
@@ -60,11 +60,17 @@ export interface InvoiceMarkResult {
 export async function markSalesInvoiced(
   docId: number,
   source: InvoiceMarkSource = "manual",
+  issuance?: { companyId: number; invoiceNumber: string; invoiceDate: string; dueDate: string },
 ): Promise<InvoiceMarkResult> {
   const [row] = await db
     .select({
       invoiceStatus: salesDocumentsTable.invoiceStatus,
       status: salesDocumentsTable.status,
+      companyId: salesDocumentsTable.companyId,
+      deliveryStatus: salesDocumentsTable.deliveryStatus,
+      invoiceNumber: salesDocumentsTable.invoiceNumber,
+      invoiceDate: salesDocumentsTable.invoiceDate,
+      dueDate: salesDocumentsTable.dueDate,
     })
     .from(salesDocumentsTable)
     .where(eq(salesDocumentsTable.id, docId));
@@ -73,8 +79,19 @@ export async function markSalesInvoiced(
     return { ok: false, docId, error: `Sales document #${docId} tidak ditemukan` };
   }
 
-  // Idempotency guard — status sudah 'invoiced'
+  // Do not accept a historical status-only label as proof of issuance.
+  const validDate = (value: unknown): value is string => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value + "T00:00:00Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  };
+  const complete = (value: { invoiceNumber: string | null; invoiceDate: string | null; dueDate: string | null }) =>
+    typeof value.invoiceNumber === "string" && value.invoiceNumber.trim() !== "" &&
+    validDate(value.invoiceDate) && validDate(value.dueDate) && value.dueDate >= value.invoiceDate;
   if (row.invoiceStatus === "invoiced") {
+    if (!complete(row) || row.companyId == null || row.companyId <= 0) {
+      return { ok: false, docId, alreadySet: true, error: "Invoice historis tidak memiliki bukti penerbitan lengkap; perlu review." };
+    }
     logger.debug({ docId, source }, "markSalesInvoiced: already invoiced, skip");
     return {
       ok: true,
@@ -86,10 +103,26 @@ export async function markSalesInvoiced(
     };
   }
 
-  await db
+  // A payment or webhook is not an issuance event. Only an explicit
+  // staff issuance request may commit status and metadata together.
+  if (!issuance || source !== "manual" || !Number.isInteger(issuance.companyId) ||
+      issuance.companyId <= 0 || issuance.companyId !== row.companyId ||
+      !complete(issuance) || !["confirmed", "done"].includes(row.status)) {
+    return { ok: false, docId, error: "Bukti penerbitan invoice atau identitas perusahaan tidak lengkap." };
+  }
+  const [updated] = await db
     .update(salesDocumentsTable)
-    .set({ invoiceStatus: "invoiced", updatedAt: new Date() })
-    .where(eq(salesDocumentsTable.id, docId));
+    .set({ invoiceStatus: "invoiced", invoiceNumber: issuance.invoiceNumber,
+      invoiceDate: issuance.invoiceDate, dueDate: issuance.dueDate,
+      ...(row.deliveryStatus === "delivered" ? { status: "done" as const } : {}),
+      updatedAt: new Date() })
+    .where(and(eq(salesDocumentsTable.id, docId),
+      eq(salesDocumentsTable.companyId, issuance.companyId),
+      eq(salesDocumentsTable.invoiceStatus, row.invoiceStatus),
+      eq(salesDocumentsTable.status, row.status),
+      eq(salesDocumentsTable.deliveryStatus, row.deliveryStatus)))
+    .returning({ id: salesDocumentsTable.id });
+  if (!updated) return { ok: false, docId, error: "Status invoice berubah; ulangi pemeriksaan." };
 
   logger.info({ docId, fromStatus: row.invoiceStatus, source }, "markSalesInvoiced: invoiceStatus set to invoiced");
 

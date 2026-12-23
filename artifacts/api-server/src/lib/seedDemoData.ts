@@ -17,6 +17,9 @@ import bcrypt from "bcryptjs";
 import { eq, sql } from "drizzle-orm";
 import { logger } from "./logger.js";
 
+// No environment or configuration override: legacy live-demo writes are retired.
+function legacyDemoSeedDisabled(): boolean { return true; }
+
 const DEMO_SO_NUMBER = "SO-DEMO-2026-001";
 
 const EXPENSE_CATEGORIES = [
@@ -162,6 +165,7 @@ async function seedAgingDemoOrders(): Promise<void> {
 }
 
 export async function seedDemoData(): Promise<void> {
+  if (legacyDemoSeedDisabled()) throw new Error("CP040_LEGACY_DEMO_SEED_DISABLED");
   try {
     // Always seed AR/AP aging demo orders — idempotent per-order, runs on
     // pre-seeded databases too so the aging reports always have rows to show.
@@ -673,6 +677,7 @@ export async function seedAirFreightRates(): Promise<void> {
 }
 
 export async function seedDemoDrivers() {
+  if (legacyDemoSeedDisabled()) throw new Error("CP040_LEGACY_DEMO_SEED_DISABLED");
   try {
     for (const d of DEMO_DRIVERS) {
       const passwordHash = await bcrypt.hash(d.password, 10);

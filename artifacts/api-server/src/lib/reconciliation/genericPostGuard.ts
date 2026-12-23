@@ -37,6 +37,12 @@ export type ApprovedReconciliationMatchIdentity = {
 export function assertGenericPostAllowed(
   match: ApprovedReconciliationMatchIdentity | null | undefined,
 ): void {
+  if ((match?.candidate_type === "customer_portal_payment" || match?.candidate_type === "customer_portal_refund")) {
+    throw new GenericPostGuardError(
+      GENERIC_POST_GUARD_CODES.CANONICAL_SETTLEMENT_APPROVAL_REQUIRED,
+      "Customer Portal settlement must use the dedicated accounting owner; generic posting/approval denied.",
+    );
+  }
   if (!match || match.candidate_type !== "qris_settlement") return;
 
   const candidateId = Number(match.candidate_id);
@@ -75,6 +81,12 @@ export function assertGenericPostAllowed(
 export function assertGenericApprovalAllowed(
   match: ApprovedReconciliationMatchIdentity | null | undefined,
 ): void {
+  if ((match?.candidate_type === "customer_portal_payment" || match?.candidate_type === "customer_portal_refund")) {
+    throw new GenericPostGuardError(
+      GENERIC_POST_GUARD_CODES.CANONICAL_SETTLEMENT_APPROVAL_REQUIRED,
+      "Customer Portal settlement must use the dedicated accounting owner; generic posting/approval denied.",
+    );
+  }
   if (!match || match.candidate_type !== "qris_settlement") return;
 
   const candidateId = Number(match.candidate_id);

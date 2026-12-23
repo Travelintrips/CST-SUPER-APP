@@ -5,8 +5,16 @@
 
 import { Router, type Request, type Response } from "express";
 import { createHash } from "crypto";
-import { db } from "@workspace/db";
+import { db, pool } from "@workspace/db";
+import { getSessionId } from "../lib/auth.js";
+import { inspectCustomerPortalDevSchema,assessCustomerPortalDevConfig } from "../lib/customerPortalDevPreflight.js";
+import { assessCustomerPortalDevReleaseFence,inspectCustomerPortalRuntimeRoleFence } from "../lib/customerPortalDevReleaseFence.js";
+import { prepareCustomerPortalLegacyRecovery,verifyCustomerPortalLegacyRecoverySnapshot } from "../lib/customerPortalLegacyRecovery.js";
+import { triageCustomerPortalLegacySettlements } from "../lib/customerPortalLegacyTriage.js";
+import { auditCustomerPortalLegacySettlements,quarantineCustomerPortalLegacyGroup } from "../lib/customerPortalLegacyRepair.js";
+import { customerPortalOwnerActionsEnabled,approveAndReconcileCustomerPortal,reconcileCustomerPortalRefund,issueCustomerPortalCreditNote,verifyCustomerPortalOwner,cancelCustomerPortalInvoice,correctCustomerPortalFee,recognizeCustomerPortalInvoice } from "../lib/customerPortalFinanceOwner.js";
 import { sql } from "drizzle-orm";
+import { customerPortalAgingAndGl } from "../lib/customerPortalFinanceReport.js";
 import { logger } from "../lib/logger.js";
 import { requireClerkUser } from "../lib/requireAdmin.js";
 import { resolveCompanyId } from "../lib/resolveCompany.js";
@@ -43,6 +51,243 @@ router.use(requireLedgerRole(FINANCE_READ_ROLES));
 
 // Inject audit context
 router.use(financeAuditMiddleware);
+
+// CP-019C: separately gated source-only owner actions. Uses the existing
+// internal-session and Finance role middleware above; does not mint a session,
+// request/change OTP, or accept an actor/company/config from client payload.
+router.post("/customer-portal/reconcile",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {paymentId,mutationId}=req.body??{};
+  const u=req.user;
+  const context={userId:u?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await approveAndReconcileCustomerPortal(client,context,paymentId,mutationId);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    logger.warn({code:msg.startsWith("CP019C_OWNER_AUTHORIZATION")?"CP019C_AUTH":"CP019C_REVIEW"},"Customer Portal reconcile rejected");
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019C_RECONCILE_REJECTED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/refund-reconcile",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {paymentId,mutationId,refundReference,amount}=req.body??{};
+  const u=req.user;
+  const context={userId:u?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await reconcileCustomerPortalRefund(client,context,paymentId,mutationId,refundReference,amount);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    logger.warn({code:msg.startsWith("CP019C_OWNER_AUTHORIZATION")?"CP019C_AUTH":"CP019C_REVIEW"},"Customer Portal refund reconciliation rejected");
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019C_REFUND_REJECTED"});
+  }finally{client.release()}
+});
+
+router.post("/customer-portal/capability",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    await verifyCustomerPortalOwner(client,context);
+    await client.query("ROLLBACK");
+    return res.json({eligible:true});
+  }catch{
+    await client.query("ROLLBACK");
+    return res.status(403).json({code:"CP019C_OWNER_AUTHORIZATION_REQUIRED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/credit-note",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {invoiceId,reference,amount,creditDate,reason}=req.body??{};
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await issueCustomerPortalCreditNote(client,context,invoiceId,reference,amount,creditDate,reason);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP019D_CREDIT_NOTE_REJECTED"});
+  }finally{client.release()}
+});
+
+router.post("/customer-portal/recognize-invoice",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const {invoiceId}=req.body??{};
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await recognizeCustomerPortalInvoice(client,context,invoiceId);
+    await client.query("COMMIT");
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const msg=error instanceof Error?error.message:"";
+    return res.status(msg.startsWith("CP019C_OWNER_AUTHORIZATION")?403:409).json({code:"CP021_INVOICE_RECOGNITION_REJECTED"});
+  }finally{client.release()}
+});
+
+// CP-020: same Owner/OTP boundary; no new permission or session mechanism.
+router.post("/customer-portal/aging-gl",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    // Owner verification uses FOR SHARE; commit no writes. All report queries
+    // see a consistent snapshot, including refunds and credit notes.
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await customerPortalAgingAndGl(client,context.companyId,req.body?.asOf);
+    await client.query("ROLLBACK");
+    if(!result.businessReportEligible)return res.status(409).json({code:"CP041_BUSINESS_AR_EVIDENCE_HOLD",message:"Bukti penerbitan dan rekonsiliasi belum lengkap; saldo tidak disertifikasi."});
+    return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_REPORT_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+// CP-023: explicit DEV-only owner actions, disabled independently by default.
+router.post("/customer-portal/legacy-settlement-audit",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP023_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await auditCustomerPortalLegacySettlements(client,context.companyId);
+    await client.query("ROLLBACK");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP023_AUDIT_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+// CP024 read-only plan; no approval, bank mutation, payment or journal writes.
+router.post("/customer-portal/legacy-settlement-triage",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP024_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await triageCustomerPortalLegacySettlements(client,context.companyId);
+    await client.query("ROLLBACK");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP024_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+// CP025 plan/revalidation is read-only. It cannot approve or execute correction.
+// CP026 read-only catalog/config preflight. No deployment or approval capability.
+router.post("/customer-portal/dev-release-preflight",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP026_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const schema=await inspectCustomerPortalDevSchema(client,context.companyId);
+    const config=assessCustomerPortalDevConfig(process.env,process.env.CUSTOMER_PORTAL_EXPECTED_DEV_PROJECT_REF??"");
+    const deploymentSafety=assessCustomerPortalDevReleaseFence(process.env);
+    const runtimeRoleFence=await inspectCustomerPortalRuntimeRoleFence(client,context.companyId);
+    await client.query("ROLLBACK");
+    return res.json({schema,config,deploymentSafety,runtimeRoleFence,release:"HOLD",approvalAllowed:false,deploymentAllowed:false});
+  }catch(error){await client.query("ROLLBACK");const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");return res.status(auth?403:409).json({code:"CP026_REVIEW_REQUIRED"});}
+  finally{client.release()}
+});
+router.post("/customer-portal/legacy-recovery-plan",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP025_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await verifyCustomerPortalOwner(client,context);
+    const expected=req.body?.expectedDigest;
+    const result=expected===undefined?await prepareCustomerPortalLegacyRecovery(client,context.companyId):
+      await verifyCustomerPortalLegacyRecoverySnapshot(client,context.companyId,expected);
+    await client.query("ROLLBACK");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP025_REVIEW_REQUIRED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/legacy-settlement-quarantine",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled()||process.env.CUSTOMER_PORTAL_LEGACY_QUARANTINE_ENABLED!=="true")
+    return res.status(404).json({code:"CP023_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {mutationId,expectedDigest,reason,decision}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    await verifyCustomerPortalOwner(client,context);
+    const result=await quarantineCustomerPortalLegacyGroup(client,{companyId:context.companyId,ownerId:context.userId,
+      mutationId,expectedDigest,reason,decision});
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP023_QUARANTINE_REJECTED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/cancel-invoice",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {invoiceId,reversalDate,reason}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await cancelCustomerPortalInvoice(client,context,invoiceId,reversalDate,reason);
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_CANCEL_REJECTED"});
+  }finally{client.release()}
+});
+router.post("/customer-portal/correct-fee",requireFinanceApproveRole,async(req:Request,res:Response)=>{
+  if(!customerPortalOwnerActionsEnabled())return res.status(404).json({code:"CP019C_DISABLED"});
+  const context={userId:req.user?.id??"",sessionId:getSessionId(req)??"",internal:req.isInternalSession===true,
+    companyId:resolveCompanyId(req),origin:req.get("origin")??""};
+  const {entryId,targetAccountId,correctionDate,reason}=req.body??{};
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await correctCustomerPortalFee(client,context,entryId,targetAccountId,correctionDate,reason);
+    await client.query("COMMIT");return res.json(result);
+  }catch(error){
+    await client.query("ROLLBACK");
+    const auth=error instanceof Error&&error.message.startsWith("CP019C_OWNER_AUTHORIZATION");
+    return res.status(auth?403:409).json({code:"CP020_CORRECTION_REJECTED"});
+  }finally{client.release()}
+});
 
 // ── FASE 1: Maker-Checker Approval ───────────────────────────────────────────
 

@@ -36,6 +36,7 @@ export function isE2EMode(): boolean {
 
 export function isProductionMode(): boolean {
   return (
+    process.env["APP_ENV"] === "production" ||
     process.env["NODE_ENV"] === "production" ||
     !!process.env["REPLIT_DEPLOYMENT"]
   );
@@ -142,6 +143,20 @@ export function checkE2ESafety(): void {
     }
   }
 
+  // Strict E2E is not a normal DEV preview. It requires explicit
+  // suppression, not inferred worker or missing-credential status.
+  if (isProductionMode()) issues.push("E2E mode is forbidden in production");
+  if (process.env.E2E_TEST_MODE === "true") {
+    const flag = (key:string) => process.env[key] === "true";
+    if (!(flag("MOCK_WHATSAPP") || flag("DISABLE_WHATSAPP"))) issues.push("E2E WhatsApp suppression required");
+    if (!(flag("MOCK_EMAIL") || flag("DISABLE_EMAIL"))) issues.push("E2E email suppression required");
+    if (!flag("MOCK_PAYMENT")) issues.push("E2E mock payment required; sandbox is not sufficient");
+    if (!flag("DISABLE_WEBHOOKS")) issues.push("E2E webhook suppression required");
+    if (!flag("DISABLE_BACKGROUND_WORKERS") || !flag("DISABLE_WORKERS") ||
+        process.env.RECONCILIATION_WORKER_ENABLED !== "false" || flag("KEEP_WORKERS")) issues.push("E2E explicit worker suppression required");
+    if (!flag("MOCK_STORAGE") || flag("ALLOW_DEV_STORAGE_WRITES") || flag("ALLOW_DEV_AI_REQUESTS")) issues.push("E2E mock storage and no external preview grants required");
+  }
+
   _status = {
     e2eMode: true,
     ...outbound,
@@ -197,10 +212,9 @@ export function getE2ESafetyStatus(): E2ESafetyStatus {
 export function assertE2ESafetyOrDie(): void {
   // checkE2ESafety() already throws on unsafe configuration; call it if not
   // yet run so the startup banner is printed and issues are surfaced.
-  if (!_status) {
-    checkE2ESafety();
-  }
-  // If checkE2ESafety() detected issues it already threw; reaching here is safe.
+  // Re-check current configuration, including a previous failed check or
+  // changes during bootstrap. Cached unsafe status must never pass.
+  checkE2ESafety();
 }
 
 /**
@@ -209,7 +223,7 @@ export function assertE2ESafetyOrDie(): void {
  */
 export function registerE2ESafetyEndpoint(router: { get: (path: string, handler: (req: unknown, res: { status: (n: number) => { json: (b: unknown) => void }, json: (b: unknown) => void }) => void) => void }): void {
   router.get("/api/health/e2e-safety", (_req, res) => {
-    if (!isE2EMode()) {
+    if (!isE2EMode() || isProductionMode()) {
       res.status(404).json({ error: "not_found" });
       return;
     }

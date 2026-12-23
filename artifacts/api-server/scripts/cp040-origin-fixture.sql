@@ -1,0 +1,2 @@
+CREATE TABLE public.cp040_origin_evidence(document_id int,source_seed_exact boolean,archive_header_exact boolean,archive_lines_exact boolean,current_header_exact boolean,current_lines_exact boolean,owner_qa_documented boolean,owner_qa_reference_exact boolean);
+INSERT INTO public.cp040_origin_evidence VALUES (102,true,true,true,true,true,false,false),(103,false,false,false,false,false,true,true),(104,false,false,false,false,false,false,false);

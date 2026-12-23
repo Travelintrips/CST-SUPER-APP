@@ -1,9 +1,12 @@
 import { Router } from "express";
+import { resolveCompanyId as resolveAuthorizedCompanyId } from "../lib/resolveCompany.js";
+import { requireFinanceApproveRole } from "../lib/financeGovernanceGuard.js";
 import { requireAdmin } from "../lib/requireAdmin.js";
 import { ensureAccountingSettings } from "../lib/accountingSeed.js";
 import {
   postEntry,
   postPurchaseReturn,
+  postVendorInvoiceAtomic,
   reclassifyPostedPurchaseInvoice,
 } from "../lib/accounting.js";
 import {
@@ -1712,52 +1715,23 @@ router.delete("/vendor-invoices/:id", async (req, res) => {
   }
 });
 
-router.post("/vendor-invoices/:id/post", async (req, res) => {
-  const id = Number(req.params.id);
-  const [vi] = await db.select().from(vendorInvoicesTable).where(eq(vendorInvoicesTable.id, id));
-  if (!vi) { res.status(404).json({ error: "Not found" }); return; }
-  if (vi.status !== "draft") { res.status(400).json({ error: "Already posted" }); return; }
-
-  // 3-way match check
-  let matchStatus = "unmatched";
-  let matchNotes = "";
-  if (vi.poId && vi.grId) {
-    const [po] = await db.select().from(purchaseDocumentsTable).where(eq(purchaseDocumentsTable.id, vi.poId));
-    const [gr] = await db.select().from(goodsReceiptsTable).where(eq(goodsReceiptsTable.id, vi.grId));
-    if (po && gr && gr.status === "confirmed") {
-      const poTotal = num(po.grandTotal);
-      const viTotal = num(vi.grandTotal);
-      const diff = Math.abs(poTotal - viTotal);
-      if (diff < 1) { matchStatus = "matched"; matchNotes = "PO, GR, VI amounts match"; }
-      else { matchStatus = "partial"; matchNotes = `Variance: ${diff.toFixed(2)}`; }
-    }
-  } else if (vi.poId) {
-    matchStatus = "partial"; matchNotes = "No GR linked";
-  }
-
-  // Post journal
+router.post("/vendor-invoices/:id/post", requireFinanceApproveRole, async (req, res) => {
   try {
-    const settings = await ensureAccountingSettings(vi.companyId ?? 1);
-    const grandTotal = num(vi.grandTotal);
-    const taxAmount = num(vi.taxAmount);
-    const netAmount = grandTotal - taxAmount;
-    const lines = [];
-    // Step 3 Fix A: jika VI linked ke GR, debit GR/IR (clearing 3-way match). Jika tidak, debit akun beban pembelian.
-    const debitAccId = (vi.grId && settings.grirAccountId) ? settings.grirAccountId : settings.purchaseExpenseAccountId;
-    const debitDesc = (vi.grId && settings.grirAccountId) ? `GR/IR clearing ${vi.invoiceNumber}` : "Purchase expense";
-    if (debitAccId) lines.push({ accountId: debitAccId, debit: netAmount, credit: 0, description: debitDesc });
-    if (taxAmount > 0 && settings.ppnInputAccountId) lines.push({ accountId: settings.ppnInputAccountId!, debit: taxAmount, credit: 0, description: "VAT in" });
-    if (settings.apAccountId) lines.push({ accountId: settings.apAccountId!, debit: 0, credit: grandTotal, description: "AP vendor invoice" });
-    if (lines.length >= 2) {
-      const entry = await postEntry({ journalId: settings.purchaseJournalId!, date: new Date(), ref: vi.invoiceNumber, description: `Vendor Invoice ${vi.invoiceNumber}`, source: "purchase_bill", sourceId: id, companyId: vi.companyId ?? 1, lines }, "PUR");
-      await db.update(vendorInvoicesTable).set({ status: "posted", threeWayMatchStatus: matchStatus, matchNotes, journalEntryId: entry.id, updatedAt: new Date() }).where(eq(vendorInvoicesTable.id, id));
-    } else {
-      await db.update(vendorInvoicesTable).set({ status: "posted", threeWayMatchStatus: matchStatus, matchNotes, updatedAt: new Date() }).where(eq(vendorInvoicesTable.id, id));
-    }
-  } catch (e) { console.error("[VI post]", e); await db.update(vendorInvoicesTable).set({ status: "posted", updatedAt: new Date() }).where(eq(vendorInvoicesTable.id, id)); }
-
-  const [updated] = await db.select().from(vendorInvoicesTable).where(eq(vendorInvoicesTable.id, id));
-  res.json(updated);
+    const companyId=resolveAuthorizedCompanyId(req);
+    const actor=String(req.user?.id??req.user?.email??"");
+    const id=Number(req.params.id);
+    const result=await db.transaction(async tx=>{
+      const journalEntryId=await postVendorInvoiceAtomic(tx,{invoiceId:id,companyId,actor});
+      const [invoice]=await tx.select().from(vendorInvoicesTable).where(and(eq(vendorInvoicesTable.id,id),eq(vendorInvoicesTable.companyId,companyId)));
+      if(!invoice||invoice.journalEntryId!==journalEntryId||invoice.status!=="posted")throw Error("VI_UPDATE_CONFLICT");
+      return invoice;
+    });
+    res.json(result);
+  }catch(error){
+    const code=error instanceof Error?error.message:"VI_POST_FAILED";
+    // Never mark posted or disclose SQL details on failure.
+    res.status(code==="VI_NOT_FOUND"?404:code.startsWith("VI_")||code.startsWith("PERIOD_CLOSED")?409:500).json({error:"Vendor invoice tidak diposting; transaksi dibatalkan.",code:code.startsWith("VI_")?code:"VI_POST_FAILED"});
+  }
 });
 
 router.post("/vendor-invoices/:id/cancel", async (req, res) => {

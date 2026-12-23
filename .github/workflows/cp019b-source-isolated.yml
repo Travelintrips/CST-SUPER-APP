@@ -1,0 +1,208 @@
+name: CP-026 DEV catalog configuration preflight and isolated finance release gate
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'artifacts/api-server/src/lib/customerPortal*'
+      - 'artifacts/api-server/src/routes/payments.ts'
+      - 'artifacts/api-server/src/lib/accounting.ts'
+      - 'artifacts/api-server/src/routes/purchaseWorkflow.ts'
+      - 'artifacts/api-server/src/routes/purchaseMiniFormRoute.ts'
+      - 'artifacts/api-server/src/routes/customerDataForm.ts'
+      - 'artifacts/api-server/scripts/cp049-vendor-posting.postgres-test.mjs'
+      - 'lib/db/migrations/cp021-*'
+      - 'lib/db/migrations/cp022-*'
+      - 'lib/db/migrations/cp023-*'
+      - 'artifacts/api-server/scripts/cp023-*'
+      - 'artifacts/api-server/scripts/cp025-*'
+      - 'artifacts/api-server/scripts/cp026-*'
+      - 'artifacts/api-server/scripts/cp028-*'
+      - 'artifacts/api-server/scripts/cp029-*'
+      - 'artifacts/api-server/scripts/cp030-*'
+      - 'artifacts/api-server/scripts/cp035-*'
+      - 'artifacts/api-server/scripts/cp036-*'
+      - 'artifacts/api-server/scripts/cp037-*'
+      - 'artifacts/api-server/scripts/cp038-*'
+      - 'artifacts/api-server/scripts/cp039-*'
+      - 'artifacts/api-server/scripts/cp040-*'
+      - 'artifacts/api-server/scripts/cp041-*'
+      - 'artifacts/api-server/scripts/cp043-*'
+      - 'artifacts/api-server/scripts/cp044-*'
+      - 'artifacts/api-server/scripts/cp045-*'
+      - 'artifacts/api-server/src/lib/cp041BusinessAgingGate.ts'
+      - 'artifacts/api-server/src/routes/reports.ts'
+      - 'artifacts/bizportal/src/pages/reports/ar-aging.tsx'
+      - 'artifacts/api-server/scripts/*cf-cp-6*harness.mjs'
+      - 'artifacts/api-server/package.json'
+      - 'artifacts/api-server/src/lib/services/invoiceStatusService.ts'
+      - 'artifacts/api-server/src/routes/sales.ts'
+      - 'scripts/cp031-*'
+      - 'scripts/cp032-*'
+      - 'artifacts/api-server/src/lib/cp029*'
+      - 'artifacts/api-server/src/lib/safeDev.ts'
+      - 'artifacts/api-server/src/lib/e2eSafetyGuard.ts'
+      - 'artifacts/api-server/scripts/cp022-*'
+      - 'artifacts/api-server/src/routes/financeGovernance.ts'
+      - 'artifacts/api-server/scripts/cp019b-*'
+      - 'artifacts/api-server/scripts/cp019d-*'
+      - 'artifacts/bizportal/src/pages/accounting/customer-portal-finance-owner.tsx'
+      - 'artifacts/bizportal/src/pages/accounting/governance.tsx'
+      - '.github/workflows/cp019b-source-isolated.yml'
+permissions:
+  contents: read
+jobs:
+  ar-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact draft source
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-ar.node-test.mjs
+      - name: CP045 offline official evidence byte custody (synthetic)
+        run: node --test artifacts/api-server/scripts/cp045-official-evidence-intake.node-test.mjs
+      - name: CP029 strict E2E and business startup fence contracts
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp029-startup-fence.node-test.mjs
+      - name: CP030 offline exact-source backup and restore review evidence
+        env:
+          CP030_EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node --test artifacts/api-server/scripts/cp030-release-evidence.node-test.mjs
+      - name: CP031 explicit Hostinger DEV frontend fence
+        run: node --test scripts/cp031-hostinger-dev-frontend.test.mjs
+      - name: CP032 portable HOLD evidence integrity
+        run: node --test scripts/cp032-hold-evidence.test.mjs
+  postgres-savepoint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17.6
+        env:
+          POSTGRES_DB: cp019b_fixture
+          POSTGRES_USER: cp019b_fixture
+          POSTGRES_PASSWORD: cp019b-fixture-only
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U cp019b_fixture -d cp019b_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact draft source
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install isolated test-only PostgreSQL client
+        run: npm install --prefix "$RUNNER_TEMP/cp019b-test-deps" --no-save --ignore-scripts --no-audit --no-fund pg@8.20.0 drizzle-orm@0.45.2 drizzle-zod@0.8.3 zod@3.25.76 esbuild@0.28.1 react@19.0.0 react-dom@19.0.0 jsdom@26.1.0
+      - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-savepoint.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Check out immutable CP049 vendor intake candidate
+        uses: actions/checkout@v4
+        with:
+          repository: Travelintrips/CST-CUSTOMER-PORTAL
+          ref: 1923be2057cf940527124e111cd5308b321a6387
+          path: _cp049_portal
+          persist-credentials: false
+      - name: Exercise CP049 vendor AP/GL atomic posting
+        run: node --test artifacts/api-server/scripts/cp049-vendor-posting.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+          CP049_PORTAL_DIR: ${{ github.workspace }}/_cp049_portal
+          CP049_PORTAL_SHA: 1923be2057cf940527124e111cd5308b321a6387
+      - name: Check out immutable paired Customer Portal candidate
+        uses: actions/checkout@v4
+        with:
+          repository: Travelintrips/CST-CUSTOMER-PORTAL
+          ref: b429731eb8419f0ed6ea708bb48bb5fc0dfbdc19
+          path: _cp021_portal
+          persist-credentials: false
+      - name: Verify paired Hostinger DEV source fence and contract
+        run: |
+          cmp scripts/cp031-hostinger-dev-frontend.mjs _cp021_portal/scripts/cp031-hostinger-dev-frontend.mjs
+          node --test _cp021_portal/scripts/cp031-hostinger-dev-frontend.test.mjs
+      - name: Exercise the actual canonical invoice adapter in disposable PostgreSQL
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-canonical-invoice.postgres-test.mjs
+        env:
+          CP021_PORTAL_DIR: ${{ github.workspace }}/_cp021_portal
+          CP021_PORTAL_SHA: b429731eb8419f0ed6ea708bb48bb5fc0dfbdc19
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP035 isolated ownership and AR provenance review
+        run: node --test artifacts/api-server/scripts/cp035-ledger-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP036 isolated invoice and bank provenance review
+        run: node --test artifacts/api-server/scripts/cp036-historical-evidence.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP037 isolated QA provenance and issuance source contract
+        run: node --test artifacts/api-server/scripts/cp037-historical-correction.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP038 quarantine and retired live QA entrypoints
+        run: node --test artifacts/api-server/scripts/cp038-quarantine.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP039 isolated QA journal reversal preview
+        run: node --test artifacts/api-server/scripts/cp039-correction.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP040 isolated master ownership evidence guard
+        run: node --test artifacts/api-server/scripts/cp040-master.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP041 consolidated origin ledger and reporting gate
+        run: |
+          node --test artifacts/api-server/scripts/cp041-consolidated.postgres-test.mjs
+          node --experimental-strip-types --test artifacts/api-server/scripts/cp041-business-aging.node-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP043 isolated independent evidence review
+        run: node --test artifacts/api-server/scripts/cp043-evidence-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP044 signed AR/GL historical review
+        run: node --test artifacts/api-server/scripts/cp044-historical-ar-gl-review.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise exact draft migration and rollback on disposable public schema
+        run: node --test artifacts/api-server/scripts/cp022-migration.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP026 read-only catalog and configuration preflight on isolated schema
+        run: node --test artifacts/api-server/scripts/cp026-dev-preflight.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP028 proposed DEV target and role fences in disposable PostgreSQL
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp028-dev-release-fence.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP023 quarantine CP024 evidence triage and exact rollback in disposable PostgreSQL
+        run: node --experimental-strip-types --test artifacts/api-server/scripts/cp023-legacy-settlement.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Rehearse CP025 logical backup and restore in the disposable service container
+        run: node --test artifacts/api-server/scripts/cp025-recovery.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+          CP025_FIXTURE_CONTAINER: ${{ job.services.postgres.id }}
+      - name: Exercise Finance Owner component in synthetic DOM
+        run: node --test artifacts/api-server/scripts/cp019d-owner-ui.node-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
