@@ -1700,7 +1700,7 @@ export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{
     if(!/^\d{1,12}(?:\.\d{1,2})?$/.test(raw))return fail("VI_INVALID_AMOUNT");
     const [w,f=""]=raw.split(".");return BigInt(w!)*100n+BigInt(f.padEnd(2,"0"));
   };
-  const locked=await client.execute(sql`SELECT id,company_id,invoice_number,vendor_invoice_ref,status,invoice_date,po_id,gr_id,supplier_id,currency,total_amount,tax_amount,grand_total,amount_paid,withholding_tax_amount,
+  const locked=await client.execute(sql`SELECT id,company_id,invoice_number,vendor_invoice_ref,status,invoice_date,po_id,gr_id,supplier_id,supplier_name,currency,total_amount,tax_amount,grand_total,amount_paid,withholding_tax_amount,
     tax_review_status,withholding_review_status,journal_entry_id,is_locked FROM vendor_invoices WHERE id=${id} AND company_id=${companyId} FOR UPDATE`);
   const vi=locked.rows[0];
   if(locked.rows.length!==1||!vi)return fail("VI_NOT_FOUND");
@@ -1719,6 +1719,18 @@ export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{
   const invoiceLines=await client.execute(sql`SELECT subtotal,tax_amount FROM vendor_invoice_lines WHERE invoice_id=${id} FOR SHARE`);
   if(!invoiceLines.rows.length||invoiceLines.rows.reduce((a,r)=>a+cents(r.subtotal),0n)!==net||invoiceLines.rows.reduce((a,r)=>a+cents(r.tax_amount),0n)!==tax)return fail("VI_LINE_AMOUNT_MISMATCH");
   const date=new Date(String(vi.invoice_date));if(!Number.isFinite(date.valueOf()))return fail("VI_DATE_INVALID");
+  // The legacy capability field is ambiguous unless both IDs and invoice
+  // number agree. A linked portal form requires exactly one submitted proof.
+  const forms=await client.execute(sql`SELECT ref_number,target_name,currency,status,submitted_data,submitted_at FROM purchase_mini_forms WHERE form_type='vendor_invoice' AND purchase_doc_id=${id} FOR SHARE`);
+  const submitted=forms.rows.filter(f=>f.status==="submitted");
+  let vendorRef=vi.vendor_invoice_ref==null?null:String(vi.vendor_invoice_ref);
+  if(forms.rows.length){
+    if(submitted.length!==1||submitted[0]?.ref_number!==vi.invoice_number||submitted[0]?.target_name!==vi.supplier_name||submitted[0]?.currency!==vi.currency||!submitted[0]?.submitted_at)return fail("VI_INTAKE_REQUIRED");
+    const data=submitted[0]?.submitted_data as Record<string,unknown>|null;
+    if(!data||typeof data.vendorInvoiceRef!=="string"||!data.vendorInvoiceRef.trim()||data.vendorInvoiceRef.length>200||cents(data.invoiceAmount)!==gross||data.invoiceDate!==date.toISOString().slice(0,10)||(vendorRef&&vendorRef!==data.vendorInvoiceRef.trim()))return fail("VI_INTAKE_MISMATCH");
+    vendorRef=data.vendorInvoiceRef.trim();
+  }
+
   const period=await client.execute(sql`SELECT is_closed FROM financial_periods WHERE company_id=${companyId} AND year=${date.getUTCFullYear()} AND month=${date.getUTCMonth()+1} FOR SHARE`);
   if(period.rows.length!==1||period.rows[0]?.is_closed!==false)return fail("VI_PERIOD_CLOSED_OR_UNDEFINED");
   const cfg=await client.execute(sql`SELECT grir_account_id,ap_account_id,ppn_input_account_id,purchase_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE`);
@@ -1743,7 +1755,7 @@ export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{
   const lines:PostingLine[]=[{accountId:grir,debit:Number(net)/100,credit:0,description:"GR/IR clearing"},{accountId:ap,debit:0,credit:Number(gross)/100,description:"AP vendor invoice"}];
   if(tax>0n)lines.push({accountId:vat,debit:Number(tax)/100,credit:0,description:"VAT in"});
   const entry=await _postEntryCore(client,{journalId,date,ref:String(vi.invoice_number),description:"Vendor invoice "+String(vi.invoice_number),source:"purchase_bill",sourceId:id,companyId,sourceModule:"purchase",sourceEventId:"purchase:vendor_invoice:"+id,createdById:args.actor,lines},"PUR","posted",true);
-  const updated=await client.execute(sql`UPDATE vendor_invoices SET status='posted',journal_entry_id=${entry.id},three_way_match_status='matched',match_notes='PO/GR/VI matched',updated_at=NOW()
+  const updated=await client.execute(sql`UPDATE vendor_invoices SET status='posted',vendor_invoice_ref=${vendorRef},journal_entry_id=${entry.id},three_way_match_status='matched',match_notes='PO/GR/VI matched',updated_at=NOW()
     WHERE id=${id} AND company_id=${companyId} AND status='draft' AND journal_entry_id IS NULL RETURNING id`);
   if(updated.rows.length!==1)return fail("VI_UPDATE_CONFLICT");
   const billed=await client.execute(sql`UPDATE purchase_documents SET bill_status='billed',updated_at=NOW() WHERE id=${vi.po_id} AND company_id=${companyId} AND bill_status<>'billed' RETURNING id`);
