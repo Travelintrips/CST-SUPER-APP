@@ -6,6 +6,9 @@ on:
       - 'artifacts/api-server/src/lib/customerPortal*'
       - 'artifacts/api-server/src/routes/payments.ts'
       - 'artifacts/api-server/src/lib/accounting.ts'
+      - 'artifacts/api-server/src/routes/purchaseWorkflow.ts'
+      - 'artifacts/api-server/src/routes/purchaseMiniFormRoute.ts'
+      - 'artifacts/api-server/scripts/cp049-vendor-posting.postgres-test.mjs'
       - 'lib/db/migrations/cp021-*'
       - 'lib/db/migrations/cp022-*'
       - 'lib/db/migrations/cp023-*'
@@ -107,6 +110,10 @@ jobs:
       - name: Install isolated test-only PostgreSQL client
         run: npm install --prefix "$RUNNER_TEMP/cp019b-test-deps" --no-save --ignore-scripts --no-audit --no-fund pg@8.20.0 drizzle-orm@0.45.2 drizzle-zod@0.8.3 zod@3.25.76 esbuild@0.28.1 react@19.0.0 react-dom@19.0.0 jsdom@26.1.0
       - run: node --experimental-strip-types --test artifacts/api-server/scripts/cp019b-savepoint.postgres-test.mjs
+        env:
+          CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
+      - name: Exercise CP049 vendor AP/GL atomic posting
+        run: node --test artifacts/api-server/scripts/cp049-vendor-posting.postgres-test.mjs
         env:
           CP019B_PG_PACKAGE: ${{ runner.temp }}/cp019b-test-deps/node_modules/pg
       - name: Check out immutable paired Customer Portal candidate

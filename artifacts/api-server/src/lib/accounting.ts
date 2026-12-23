@@ -1687,6 +1687,70 @@ export async function postSalesInvoice(args: {
   }
 }
 
+/** Finance-approved vendor bill, on the caller's transaction only.
+ * Strict full PO/GR match for this path; partial/withholding/FX need separate review.
+ * No seed, global DB, implicit migration, async posting or worker. */
+export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{invoiceId:number;companyId:number;actor:string}):Promise<number>{
+  const companyId=requireAccountingCompanyId(args.companyId);
+  const id=args.invoiceId;
+  if(!Number.isInteger(id)||id<=0||!args.actor)throw Error("VI_INVALID_CONTEXT");
+  const fail=(code:string):never=>{throw Error(code);};
+  const cents=(value:unknown):bigint=>{
+    const raw=String(value??"");
+    if(!/^\d{1,12}(?:\.\d{1,2})?$/.test(raw))return fail("VI_INVALID_AMOUNT");
+    const [w,f=""]=raw.split(".");return BigInt(w!)*100n+BigInt(f.padEnd(2,"0"));
+  };
+  const locked=await client.execute(sql`SELECT id,company_id,invoice_number,vendor_invoice_ref,status,invoice_date,po_id,gr_id,supplier_id,currency,total_amount,tax_amount,grand_total,amount_paid,withholding_tax_amount,
+    tax_review_status,withholding_review_status,journal_entry_id,is_locked FROM vendor_invoices WHERE id=${id} AND company_id=${companyId} FOR UPDATE`);
+  const vi=locked.rows[0];
+  if(locked.rows.length!==1||!vi)return fail("VI_NOT_FOUND");
+  if(vi.status!=="draft"||vi.journal_entry_id!=null||vi.is_locked!==false||cents(vi.amount_paid)!==0n)return fail("VI_NOT_DRAFT");
+  if(vi.currency!=="IDR"||cents(vi.withholding_tax_amount)!==0n||vi.tax_review_status!=="not_required"||vi.withholding_review_status!=="not_required")return fail("VI_SPECIAL_REVIEW_REQUIRED");
+  const net=cents(vi.total_amount),tax=cents(vi.tax_amount),gross=cents(vi.grand_total);
+  if(net<=0n||gross!==net+tax||!vi.po_id||!vi.gr_id||!vi.supplier_id)return fail("VI_MATCH_REQUIRED");
+  const po=await client.execute(sql`SELECT id FROM purchase_documents WHERE id=${vi.po_id} AND company_id=${companyId} AND supplier_id=${vi.supplier_id}
+    AND kind='order' AND status IN ('confirmed','done') AND receive_status='received' AND bill_status<>'billed'
+    AND total_amount=${Number(net)/100} AND tax_amount=${Number(tax)/100} AND grand_total=${Number(gross)/100} FOR UPDATE`);
+  const gr=await client.execute(sql`SELECT id,journal_entry_id FROM goods_receipts WHERE id=${vi.gr_id} AND po_id=${vi.po_id} AND company_id=${companyId} AND supplier_id=${vi.supplier_id}
+    AND status='confirmed' AND journal_entry_id IS NOT NULL FOR SHARE`);
+  if(po.rows.length!==1||gr.rows.length!==1)return fail("VI_MATCH_REQUIRED");
+  const gl=await client.execute(sql`SELECT po_line_id,qty_ordered,qty_received,qty_rejected,subtotal FROM goods_receipt_lines WHERE gr_id=${vi.gr_id} FOR SHARE`);
+  if(!gl.rows.length||gl.rows.some(r=>!r.po_line_id||Number(r.qty_ordered)<=0||Number(r.qty_ordered)!==Number(r.qty_received)||Number(r.qty_rejected)!==0)||gl.rows.reduce((a,r)=>a+cents(r.subtotal),0n)!==net)return fail("VI_RECEIPT_AMOUNT_MISMATCH");
+  const invoiceLines=await client.execute(sql`SELECT subtotal,tax_amount FROM vendor_invoice_lines WHERE invoice_id=${id} FOR SHARE`);
+  if(!invoiceLines.rows.length||invoiceLines.rows.reduce((a,r)=>a+cents(r.subtotal),0n)!==net||invoiceLines.rows.reduce((a,r)=>a+cents(r.tax_amount),0n)!==tax)return fail("VI_LINE_AMOUNT_MISMATCH");
+  const date=new Date(String(vi.invoice_date));if(!Number.isFinite(date.valueOf()))return fail("VI_DATE_INVALID");
+  const period=await client.execute(sql`SELECT is_closed FROM financial_periods WHERE company_id=${companyId} AND year=${date.getUTCFullYear()} AND month=${date.getUTCMonth()+1} FOR SHARE`);
+  if(period.rows.length!==1||period.rows[0]?.is_closed!==false)return fail("VI_PERIOD_CLOSED_OR_UNDEFINED");
+  const cfg=await client.execute(sql`SELECT grir_account_id,ap_account_id,ppn_input_account_id,purchase_journal_id FROM accounting_settings WHERE company_id=${companyId} FOR SHARE`);
+  if(cfg.rows.length!==1)return fail("VI_SETTINGS_MISSING");
+  const c=cfg.rows[0]!;
+  const grir=Number(c.grir_account_id),ap=Number(c.ap_account_id),vat=Number(c.ppn_input_account_id),journalId=Number(c.purchase_journal_id);
+  const ids=[grir,ap,...(tax>0n?[vat]:[])];
+  if(ids.some(a=>!Number.isInteger(a)||a<=0)||new Set(ids).size!==ids.length||!Number.isInteger(journalId)||journalId<=0)return fail("VI_COA_INVALID");
+  const accounts=await client.execute(sql`SELECT id,type FROM chart_of_accounts WHERE company_id=${companyId} AND is_active AND is_postable AND NOT is_header AND status='ACTIVE' AND id IN (${sql.join(ids.map(a=>sql`${a}`),sql`, `)}) FOR SHARE`);
+  const roles=new Map(accounts.rows.map(a=>[Number(a.id),a.type]));
+  if(roles.get(grir)!=="liability"||roles.get(ap)!=="liability"||(tax>0n&&roles.get(vat)!=="asset"))return fail("VI_COA_INVALID");
+  const accrual=await client.execute(sql`SELECT id FROM accounting_entries WHERE id=${gr.rows[0]!.journal_entry_id} AND company_id=${companyId} AND source='grn_receipt' AND source_id=${vi.gr_id} AND status='posted' AND total_debit=${Number(net)/100} AND total_credit=${Number(net)/100} FOR SHARE`);
+  if(accrual.rows.length!==1)return fail("VI_GR_JOURNAL_INVALID");
+  const accrualLines=await client.execute(sql`SELECT account_id,debit,credit FROM accounting_entry_lines WHERE entry_id=${gr.rows[0]!.journal_entry_id} AND company_id=${companyId} FOR SHARE`);
+  if(accrualLines.rows.reduce((a,r)=>a+cents(r.debit),0n)!==net||accrualLines.rows.reduce((a,r)=>a+cents(r.credit),0n)!==net||
+     accrualLines.rows.filter(r=>Number(r.account_id)===grir).reduce((a,r)=>a+cents(r.credit)-cents(r.debit),0n)!==net)return fail("VI_GR_JOURNAL_INVALID");
+  const j=await client.execute(sql`SELECT id FROM accounting_journals WHERE id=${journalId} AND company_id=${companyId} AND is_active AND type='purchase' FOR SHARE`);
+  if(j.rows.length!==1)return fail("VI_JOURNAL_INVALID");
+  // A draft with any pre-existing journal needs reconciliation, not promotion.
+  const prior=await client.execute(sql`SELECT id FROM accounting_entries WHERE company_id=${companyId} AND source='purchase_bill' AND (source_id=${id} OR ref=${String(vi.invoice_number)})`);
+  if(prior.rows.length)return fail("VI_JOURNAL_ALREADY_EXISTS");
+  const lines:PostingLine[]=[{accountId:grir,debit:Number(net)/100,credit:0,description:"GR/IR clearing"},{accountId:ap,debit:0,credit:Number(gross)/100,description:"AP vendor invoice"}];
+  if(tax>0n)lines.push({accountId:vat,debit:Number(tax)/100,credit:0,description:"VAT in"});
+  const entry=await _postEntryCore(client,{journalId,date,ref:String(vi.invoice_number),description:"Vendor invoice "+String(vi.invoice_number),source:"purchase_bill",sourceId:id,companyId,sourceModule:"purchase",sourceEventId:"purchase:vendor_invoice:"+id,createdById:args.actor,lines},"PUR","posted",true);
+  const updated=await client.execute(sql`UPDATE vendor_invoices SET status='posted',journal_entry_id=${entry.id},three_way_match_status='matched',match_notes='PO/GR/VI matched',updated_at=NOW()
+    WHERE id=${id} AND company_id=${companyId} AND status='draft' AND journal_entry_id IS NULL RETURNING id`);
+  if(updated.rows.length!==1)return fail("VI_UPDATE_CONFLICT");
+  const billed=await client.execute(sql`UPDATE purchase_documents SET bill_status='billed',updated_at=NOW() WHERE id=${vi.po_id} AND company_id=${companyId} AND bill_status<>'billed' RETURNING id`);
+  if(billed.rows.length!==1)return fail("VI_PO_UPDATE_CONFLICT");
+  return entry.id;
+}
+
 /**
  * Customer Portal-only canonical invoice posting on the consumer's existing
  * transaction. This path does not seed accounting settings, execute a migration,
