@@ -5,8 +5,11 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import {
   db,
   purchaseMiniFormsTable,
+  vendorInvoicesTable,
+  purchaseDocumentsTable,
 } from "@workspace/db";
-import { requireClerkUser } from "../lib/requireAdmin.js";
+import { resolveCompanyId } from "../lib/resolveCompany.js";
+import { requireAdmin, requireClerkUser } from "../lib/requireAdmin.js";
 import { logger } from "../lib/logger.js";
 
 export const purchaseMiniPublicRouter = Router();
@@ -80,6 +83,15 @@ purchaseMiniAdminRouter.post("/create", async (req: Request, res: Response) => {
   }
 
   try {
+    if(formType==="vendor_invoice"){
+      if(!(await requireAdmin(req,res)))return;
+      const companyId=resolveCompanyId(req);
+      if(!Number.isInteger(purchaseDocId)||!purchaseDocId||!refNumber||!targetName||currency!=="IDR")return res.status(400).json({error:"Identitas invoice wajib lengkap."});
+      const [bound]=await db.select({id:vendorInvoicesTable.id}).from(vendorInvoicesTable)
+        .innerJoin(purchaseDocumentsTable,and(eq(purchaseDocumentsTable.id,vendorInvoicesTable.poId),eq(purchaseDocumentsTable.companyId,vendorInvoicesTable.companyId),eq(purchaseDocumentsTable.supplierId,vendorInvoicesTable.supplierId)))
+        .where(and(eq(vendorInvoicesTable.id,purchaseDocId),eq(vendorInvoicesTable.companyId,companyId),eq(vendorInvoicesTable.invoiceNumber,refNumber),eq(vendorInvoicesTable.supplierName,targetName),eq(vendorInvoicesTable.currency,currency),eq(vendorInvoicesTable.status,"draft"),eq(purchaseDocumentsTable.kind,"order"))).limit(1);
+      if(!bound)return res.status(404).json({error:"Invoice draft tidak ditemukan pada company aktif."});
+    }
     const token = randomBytes(24).toString("hex");
     const expiresAt = new Date(Date.now() + expiresInDays * 86_400_000);
 

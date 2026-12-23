@@ -8,6 +8,7 @@ on:
       - 'artifacts/api-server/src/lib/accounting.ts'
       - 'artifacts/api-server/src/routes/purchaseWorkflow.ts'
       - 'artifacts/api-server/src/routes/purchaseMiniFormRoute.ts'
+      - 'artifacts/api-server/src/routes/customerDataForm.ts'
       - 'artifacts/api-server/scripts/cp049-vendor-posting.postgres-test.mjs'
       - 'lib/db/migrations/cp021-*'
       - 'lib/db/migrations/cp022-*'

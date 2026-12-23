@@ -1721,12 +1721,12 @@ export async function postVendorInvoiceAtomic(client: AtomicPostingClient,args:{
   const date=new Date(String(vi.invoice_date));if(!Number.isFinite(date.valueOf()))return fail("VI_DATE_INVALID");
   // The legacy capability field is ambiguous unless both IDs and invoice
   // number agree. A linked portal form requires exactly one submitted proof.
-  const forms=await client.execute(sql`SELECT ref_number,target_name,currency,status,submitted_data,submitted_at FROM purchase_mini_forms WHERE form_type='vendor_invoice' AND purchase_doc_id=${id} FOR SHARE`);
+  const forms=await client.execute(sql`SELECT ref_number,target_name,currency,status,submission_data,submitted_at FROM purchase_mini_forms WHERE form_type='vendor_invoice' AND purchase_doc_id=${id} FOR SHARE`);
   const submitted=forms.rows.filter(f=>f.status==="submitted");
   let vendorRef=vi.vendor_invoice_ref==null?null:String(vi.vendor_invoice_ref);
   if(forms.rows.length){
     if(submitted.length!==1||submitted[0]?.ref_number!==vi.invoice_number||submitted[0]?.target_name!==vi.supplier_name||submitted[0]?.currency!==vi.currency||!submitted[0]?.submitted_at)return fail("VI_INTAKE_REQUIRED");
-    const data=submitted[0]?.submitted_data as Record<string,unknown>|null;
+    const data=submitted[0]?.submission_data as Record<string,unknown>|null;
     if(!data||typeof data.vendorInvoiceRef!=="string"||!data.vendorInvoiceRef.trim()||data.vendorInvoiceRef.length>200||cents(data.invoiceAmount)!==gross||data.invoiceDate!==date.toISOString().slice(0,10)||(vendorRef&&vendorRef!==data.vendorInvoiceRef.trim()))return fail("VI_INTAKE_MISMATCH");
     vendorRef=data.vendorInvoiceRef.trim();
   }

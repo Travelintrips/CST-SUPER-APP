@@ -50,7 +50,7 @@ test("CP049 actual canonical vendor AP/GL atomic posting (disposable PostgreSQL,
  CREATE TABLE public.goods_receipts(id int primary key,po_id int,company_id int,supplier_id int,status text,journal_entry_id int);
  CREATE TABLE public.goods_receipt_lines(gr_id int,po_line_id int,qty_ordered numeric,qty_received numeric,qty_rejected numeric,subtotal numeric);
  CREATE TABLE public.vendor_invoice_lines(invoice_id int,subtotal numeric,tax_amount numeric);
- CREATE TABLE public.purchase_mini_forms(token text primary key,form_type text,purchase_doc_id int,ref_number text,title text,notes text,target_name text,currency text,payload jsonb,status text,submitted_data jsonb,submitted_at timestamp,expires_at timestamp);
+ CREATE TABLE public.purchase_mini_forms(token text primary key,form_type text,purchase_doc_id int,ref_number text,title text,notes text,target_name text,currency text,payload jsonb,status text,submission_data jsonb,submitted_at timestamp,expires_at timestamp);
  INSERT INTO financial_periods VALUES(1,2026,12,false,false);
  INSERT INTO accounting_settings VALUES(1,11,12,13,21);
  INSERT INTO chart_of_accounts VALUES(11,1,'liability',true,true,false,'ACTIVE'),(12,1,'liability',true,true,false,'ACTIVE'),(13,1,'asset',true,true,false,'ACTIVE'),(14,2,'liability',true,true,false,'ACTIVE'),(15,1,'asset',true,true,false,'ACTIVE');

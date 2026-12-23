@@ -1,4 +1,6 @@
 import { Router, type Request, type Response } from "express";
+import { requireAdmin } from "../lib/requireAdmin.js";
+import { resolveCompanyId } from "../lib/resolveCompany.js";
 import { randomBytes } from "crypto";
 import { eq, and } from "drizzle-orm";
 import { sql } from "drizzle-orm";
@@ -7,12 +9,8 @@ import {
   logisticOrdersTable,
   logisticOrderRfqsTable,
   logisticOrderItemsTable,
-  suppliersTable,
-  rfqVendorLinksTable,
-  vmfActivityLogTable,
 } from "@workspace/db";
 import { sendViaService as sendWhatsApp } from "../lib/waTransport.js";
-import { getAdminGroupWa } from "../lib/adminWa.js";
 import { getPreferredDomain } from "../lib/domain.js";
 import { logger } from "../lib/logger.js";
 import rateLimit from "express-rate-limit";
@@ -122,11 +120,14 @@ export async function generateCustomerDataToken(rfqId: number, orderId: number, 
 // ─── PUBLIC: GET /api/customer-data/:token ────────────────────────────────────
 customerDataFormPublicRouter.get("/:token", cdGetLimiter, async (req: Request, res: Response) => {
   const { token } = req.params;
+  if(typeof token!=="string"||! /^[a-f0-9]{64}$/.test(token))return res.status(404).json({error:"Link tidak ditemukan"});
 
   try {
     const rows = await db.execute(sql.raw(`
       SELECT t.id, t.rfq_id, t.order_id, t.missing_fields, t.custom_message, t.expires_at, t.submitted_at
       FROM logistic_customer_data_tokens t
+      JOIN logistic_order_rfqs r ON r.id=t.rfq_id AND r.order_id=t.order_id
+      JOIN logistic_orders o ON o.id=t.order_id AND o.company_id>0
       WHERE t.token = '${safeStr(token)}'
     `)) as unknown as Record<string, unknown>[];
 
@@ -171,113 +172,19 @@ customerDataFormPublicRouter.get("/:token", cdGetLimiter, async (req: Request, r
 });
 
 // ─── PUBLIC: POST /api/customer-data/:token ───────────────────────────────────
-customerDataFormPublicRouter.post("/:token", cdPostLimiter, async (req: Request, res: Response) => {
-  const { token } = req.params;
-  const { fieldValues } = req.body as { fieldValues?: Record<string, string> };
-
-  if (!fieldValues || typeof fieldValues !== "object") {
-    return res.status(400).json({ error: "Data tidak valid" });
-  }
-
-  try {
-    const rows = await db.execute(sql.raw(`
-      SELECT t.id, t.rfq_id, t.order_id, t.expires_at, t.submitted_at
-      FROM logistic_customer_data_tokens t
-      WHERE t.token = '${safeStr(token)}'
-    `)) as unknown as Record<string, unknown>[];
-
-    if (!rows.length) return res.status(404).json({ error: "Link tidak ditemukan" });
-    const rec = rows[0];
-
-    if (rec.expires_at && new Date(String(rec.expires_at)) < new Date()) {
-      return res.status(410).json({ error: "Link ini sudah kadaluarsa" });
-    }
-
-    const [order] = await db.select().from(logisticOrdersTable)
-      .where(eq(logisticOrdersTable.id, Number(rec.order_id)));
-    if (!order) return res.status(404).json({ error: "Order tidak ditemukan" });
-
-    // Update logistic_orders dengan field yang relevan
-    const orderUpdates: Record<string, string> = {};
-    const itemUpdates: Record<string, string> = {};
-
-    const orderFields = ["customerName", "phone", "email", "origin", "destination", "commodity", "grossWeight", "volumeCbm", "jumlahKoli", "truckType"];
-    const itemFields = ["shipperName", "consigneeName", "hsCode", "awbInstruction", "blInstruction", "containerType", "npwp", "nib", "pickupAddress", "deliveryAddress", "picPickup"];
-
-    for (const [key, val] of Object.entries(fieldValues)) {
-      if (!val || String(val).trim() === "") continue;
-      if (orderFields.includes(key)) orderUpdates[key] = String(val).trim();
-      else if (itemFields.includes(key)) itemUpdates[key] = String(val).trim();
-    }
-
-    // Translate camelCase to snake_case for DB update
-    const camelToSnake: Record<string, string> = {
-      customerName: "customer_name", phone: "phone", email: "email",
-      origin: "origin", destination: "destination", commodity: "commodity",
-      grossWeight: "gross_weight", volumeCbm: "volume_cbm",
-      jumlahKoli: "jumlah_koli", truckType: "truck_type",
-    };
-
-    const orderSetParts = Object.entries(orderUpdates)
-      .map(([k, v]) => `${camelToSnake[k] ?? k} = '${safeStr(v)}'`)
-      .filter(Boolean);
-
-    if (orderSetParts.length > 0) {
-      await db.execute(sql.raw(`
-        UPDATE logistic_orders SET ${orderSetParts.join(", ")} WHERE id = ${order.id}
-      `));
-    }
-
-    if (Object.keys(itemUpdates).length > 0) {
-      const items = await db.select({ id: logisticOrderItemsTable.id, inputData: logisticOrderItemsTable.inputData })
-        .from(logisticOrderItemsTable).where(eq(logisticOrderItemsTable.orderId, order.id));
-
-      for (const item of items) {
-        const merged = { ...(item.inputData as Record<string, unknown> ?? {}), ...itemUpdates };
-        await db.execute(sql.raw(`
-          UPDATE logistic_order_items SET input_data = '${safeStr(JSON.stringify(merged))}'::jsonb WHERE id = ${item.id}
-        `));
-      }
-    }
-
-    // Mark token as submitted
-    await db.execute(sql.raw(`
-      UPDATE logistic_customer_data_tokens
-      SET submitted_at = NOW(), submitted_data = '${safeStr(JSON.stringify(fieldValues))}'::jsonb
-      WHERE id = ${rec.id}
-    `));
-
-    // Audit log
-    await db.insert(vmfActivityLogTable).values({
-      entityType: "order",
-      entityId: order.id,
-      action: "customer_data_submitted",
-      actor: "customer",
-      note: `Customer ${order.customerName} submitted data via mini form (token)`,
-      data: fieldValues as Record<string, unknown>,
-    }).catch(() => {});
-
-    // WA ke admin
-    const adminGroupWa = await getAdminGroupWa().catch(() => null);
-    if (adminGroupWa) {
-      const updatedFields = Object.entries(fieldValues).map(([k, v]) => `  • ${k}: ${v}`).join("\n");
-      const msg = `📋 *DATA CUSTOMER DIUPDATE — ${order.orderNumber}*\n\nCustomer *${order.customerName}* telah mengisi form data.\n\nField diupdate:\n${updatedFields}\n\n_${ts()}_`;
-      sendWhatsApp(adminGroupWa, msg, { context: "customer-data-submitted" }).catch(() => {});
-    }
-
-    return res.json({
-      ok: true,
-      message: "Data berhasil disimpan. Terima kasih!",
-    });
-  } catch (e) {
-    logger.error({ e }, "customer-data POST error");
-    return res.status(500).json({ error: "Terjadi kesalahan server" });
-  }
+customerDataFormPublicRouter.post("/:token", cdPostLimiter, async (_req: Request, res: Response) => {
+  // Standalone Customer Portal owns the audited immutable intake transaction.
+  // Never allow this legacy endpoint to overwrite identity or quoted order data.
+  return res.status(409).json({error:"Gunakan formulir Customer Portal resmi. Perubahan order memerlukan pemeriksaan."});
 });
 
 // ─── ADMIN: POST /logistic/rfq/:rfqId/request-customer-data-form ─────────────
 // Generate token & kirim link form ke customer
 customerDataFormAdminRouter.post("/rfq/:rfqId/request-customer-data-form", async (req: Request, res: Response) => {
+  if(!(await requireAdmin(req,res)))return;
+  let companyId:number;
+  try{companyId=resolveCompanyId(req);}catch{return res.status(403).json({message:"Company context diperlukan"});}
+
   const { missingFields, customMessage } = req.body as {
     missingFields?: string[]; customMessage?: string;
   };
@@ -290,7 +197,7 @@ customerDataFormAdminRouter.post("/rfq/:rfqId/request-customer-data-form", async
   if (!rfq) return res.status(404).json({ message: "RFQ tidak ditemukan" });
 
   const [order] = await db.select().from(logisticOrdersTable)
-    .where(eq(logisticOrdersTable.id, rfq.orderId));
+    .where(and(eq(logisticOrdersTable.id, rfq.orderId),eq(logisticOrdersTable.companyId, companyId)));
   if (!order) return res.status(404).json({ message: "Order tidak ditemukan" });
 
   if (!order.phone) return res.status(400).json({ message: "Nomor WA customer tidak tersedia" });
